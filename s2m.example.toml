@@ -1,0 +1,52 @@
+# Copy to s2m.toml and edit.
+
+# Sensors to pull from live in this JSON file, managed from the dashboard's
+# S2M tab (or the API). Each entry:
+#   {"name": "north", "url": "ws://10.2.60.50:8888/api/v2", "filtered": true,
+#    "detectors": [], "position": {"lat": 0.0, "lon": 0.0, "hae": 0.0}}
+# detectors empty = all; filtered = only 'drone' labelled candidates;
+# position (optional, HAE metres) overrides what the node reports.
+nodes_file = "nodes.json"
+
+# Local HTTP API used by the dashboard. Keep on loopback; the dashboard
+# proxies it. Endpoints: GET/POST /api/nodes, DELETE /api/nodes/{name},
+# GET /api/nodes/{name}/stream (Server-Sent Events of raw frames).
+[api]
+bind = "127.0.0.1:8767"
+
+# Fallback until DetectorRangeEstimate is decoded: point placed at this slant
+# range along the bearing, with ce_m horizontal error.
+[range]
+assumed_m = 300.0
+ce_m = 300.0
+
+# Search cues for MEDUSA, camera-agnostic: cameras behind MEDUSA turn these
+# into their own pan/tilt.
+# One node: a search cone along the bearing ray, as points (lat/lon/hae) with a
+# radius each, from min_range_m out to max_range_m, cut short where it reaches
+# ceiling_m above the sensor or floor_m below it (the ground).
+# Two or more nodes whose rays pass within gate_m (+ 2 x sigma x range) and
+# correlate_window_s: a fix (lat/lon/hae) with an error radius.
+# Cues go to [rest] as {"type":"cue",...}, to --print, and to GET /api/cues.
+[cue]
+bearing_sigma_deg = 3.0
+min_range_m = 20.0
+max_range_m = 1000.0
+ceiling_m = 400.0
+floor_m = 5.0
+correlate_window_s = 2.0
+gate_m = 30.0
+interval_s = 1.0
+
+# CoT over UDP. Multicast address or unicast host:port.
+[cot]
+addr = "239.2.3.1:6969"
+event_type = "a-u-A-M-F-Q"
+how = "m-r"
+stale_s = 10
+multicast_ttl = 1
+
+# Generic JSON POST until MEDUSA's schema is known.
+# [rest]
+# url = "http://medusa.local/api/ingest"
+# bearer_token = "..."

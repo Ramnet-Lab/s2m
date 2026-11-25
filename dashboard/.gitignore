@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+*.log
+monitor.log
+.DS_Store
+.venv/
+sensor_gps.json
+sensor_gps.json.tmp

@@ -1,0 +1,756 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Network Status</title>
+<link rel="stylesheet" href="/vendor/leaflet/leaflet.css">
+<script src="/vendor/leaflet/leaflet.js"></script>
+<style>
+  :root { --bg:#0f1419; --card:#1a2129; --line:#2a333d; --text:#e6e9ec; --muted:#8a96a3;
+          --green:#22c55e; --yellow:#eab308; --red:#ef4444; --gray:#64748b; --accent:#3b82f6; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--text);
+         font:15px/1.4 -apple-system, system-ui, sans-serif; padding:24px 16px; }
+  .wrap { max-width:1100px; margin:0 auto; }
+  header { display:flex; justify-content:space-between; align-items:center;
+           flex-wrap:wrap; gap:8px 16px; margin-bottom:16px; }
+  h1 { margin:0; font-size:22px; }
+  h2 { font-size:13px; text-transform:uppercase; letter-spacing:.06em; color:var(--muted);
+       margin:24px 0 10px; font-weight:600; }
+  .summary { color:var(--muted); }
+  .summary b { color:var(--text); }
+
+  .tabs { display:flex; gap:4px; }
+  .tab { background:var(--card); color:var(--muted); border:1px solid var(--line);
+         padding:7px 16px; border-radius:8px; cursor:pointer; font:inherit; }
+  .tab.on { background:var(--accent); color:#fff; border-color:var(--accent); }
+
+  form { display:flex; flex-wrap:wrap; gap:8px; background:var(--card); padding:12px;
+         border-radius:10px; align-items:center; }
+  input { background:var(--bg); color:var(--text); border:1px solid var(--line);
+          border-radius:6px; padding:8px 10px; font:inherit; flex:1 1 150px; min-width:0; }
+  input.coord { flex:1 1 90px; }
+  button { font:inherit; border:0; border-radius:6px; padding:8px 14px; cursor:pointer; }
+  .primary { background:var(--accent); color:#fff; }
+  .ghost { background:transparent; color:var(--muted); }
+  .formmsg { width:100%; font-size:13px; color:var(--red); min-height:0; }
+  .formmsg:empty { display:none; }
+
+  .list { background:var(--card); border-radius:10px; overflow:hidden; }
+  .row { display:grid; align-items:center; gap:12px; padding:10px 14px;
+         grid-template-columns:14px minmax(140px,2fr) minmax(120px,1.2fr) 110px 60px 110px 90px 80px;
+         border-top:1px solid var(--line); border-left:4px solid transparent; }
+  .row.head { border-top:0; font-size:12px; color:var(--muted); text-transform:uppercase;
+              letter-spacing:.05em; padding-top:8px; padding-bottom:8px; }
+  .sort { background:none; border:0; padding:0; font:inherit; color:inherit; text-transform:inherit;
+          letter-spacing:inherit; text-align:left; cursor:pointer; border-radius:0; }
+  .sort:hover, .sort.on { color:var(--text); }
+  .row.green { border-left-color:var(--green); }
+  .row.yellow { border-left-color:var(--yellow); }
+  .row.red { border-left-color:var(--red); background:rgba(239,68,68,.06); }
+  .dot { width:12px; height:12px; border-radius:50%; background:var(--gray); }
+  .green .dot { background:var(--green); box-shadow:0 0 6px var(--green); }
+  .yellow .dot { background:var(--yellow); box-shadow:0 0 6px var(--yellow); }
+  .red .dot { background:var(--red); box-shadow:0 0 6px var(--red); animation:blink 1s infinite; }
+  @keyframes blink { 50% { opacity:.3; } }
+  .name { font-weight:600; overflow-wrap:anywhere; }
+  .pin { display:inline-block; margin-top:3px; font-size:12px; font-weight:400;
+         color:var(--accent); cursor:pointer; text-decoration:none; }
+  .pin:hover { text-decoration:underline; }
+  .pin.manual { color:var(--muted); }
+  .subline { display:block; margin-top:3px; font-size:12px; font-weight:400; color:var(--muted); }
+  .subline .mode-on { color:var(--green); }
+  .subline .mode-off { color:var(--yellow); }
+  .ip { color:var(--muted); font-family:ui-monospace, Menlo, monospace; font-size:14px; }
+  a.ip { text-decoration:none; }
+  a.ip:hover { color:var(--accent); text-decoration:underline; }
+  .pwr.low { color:var(--red); font-weight:600; }
+  .pwr.mid { color:var(--yellow); font-weight:600; }
+  .pwr.bat { color:var(--text); font-weight:600; }
+  .pwr.ok { color:var(--green); font-weight:600; }
+  .num { font-variant-numeric:tabular-nums; }
+  .muted { color:var(--muted); }
+  .actions { display:flex; justify-content:flex-end; }
+  .actions button { background:none; color:var(--muted); padding:4px 6px; font-size:13px; }
+  .actions button:hover { color:var(--text); }
+  form.row { display:flex; flex-wrap:wrap; border-left-color:var(--accent); }
+  form.row input { padding:6px 8px; }
+  .editbtns { display:flex; gap:6px; }
+  .editbtns button { padding:6px 12px; }
+  @media (max-width:720px) {
+    .row:not(form) { grid-template-columns:14px 1fr auto; }
+    .row.head { display:none; }
+    .row > .ip, .row > .loss, .row > .lat, .row > .pwr { grid-column:2; }
+    .row > .stat { display:none; }
+    .row > .actions { grid-row:1; grid-column:3; }
+  }
+  .err { margin-bottom:12px; color:var(--red); display:none; }
+  .empty { color:var(--muted); margin-top:24px; }
+
+  /* Full-bleed: break out of the 1100px centered column to span the viewport. */
+  #mapView { display:none; width:100vw; position:relative; left:50%; margin-left:-50vw;
+             padding:0 16px; }
+  .maptools { display:flex; align-items:center; gap:14px; margin-bottom:10px; flex-wrap:wrap; }
+  .maptools .ghost { border:1px solid var(--line); }
+  .legend { color:var(--muted); font-size:13px; display:flex; align-items:center; gap:6px; }
+  .lg { display:inline-block; width:12px; height:12px; background:var(--muted); border:2px solid #fff; vertical-align:middle; }
+  .lg.circle { border-radius:50%; } .lg.square { border-radius:3px; margin-left:8px; }
+  .mapmsg { color:var(--muted); font-size:13px; }
+  .mk { display:block; width:16px; height:16px; border:2px solid #fff; box-shadow:0 0 0 1px rgba(0,0,0,.45); }
+  .mk.circle { border-radius:50%; }
+  .mk.square { border-radius:3px; }
+  /* permanent name labels over markers */
+  .leaflet-tooltip.mklabel { background:rgba(15,20,25,.82); color:#fff; border:none;
+    box-shadow:none; font:600 12px/1.2 -apple-system, system-ui, sans-serif;
+    padding:2px 6px; border-radius:5px; white-space:nowrap; }
+  .leaflet-tooltip.mklabel::before { display:none; }  /* hide the little arrow */
+  #map { height:calc(100vh - 150px); min-height:480px; border-radius:10px; border:1px solid var(--line); }
+  .mapnote { color:var(--muted); font-size:13px; margin:10px 2px 0; }
+  .leaflet-popup-content { font:14px/1.4 -apple-system, system-ui, sans-serif; }
+  .leaflet-popup-content b { font-size:15px; }
+  a.portal { display:inline-block; margin-top:8px; padding:5px 10px; background:var(--accent);
+    color:#fff; border-radius:6px; text-decoration:none; font-weight:600; font-size:13px; }
+  a.portal:hover { filter:brightness(1.1); }
+
+  /* S2M tab */
+  #s2mView { display:none; }
+  .s2mbar { display:flex; align-items:center; gap:10px; margin-bottom:10px; color:var(--muted); font-size:13px; }
+  select { background:var(--bg); color:var(--text); border:1px solid var(--line); border-radius:6px;
+           padding:8px 10px; font:inherit; flex:1 1 180px; min-width:0; }
+  label.chk { color:var(--muted); font-size:13px; display:flex; align-items:center; gap:6px; white-space:nowrap; }
+  label.chk input { flex:none; }
+  .s2mrow { display:grid; align-items:center; gap:12px; padding:10px 14px; border-top:1px solid var(--line);
+            grid-template-columns:14px minmax(110px,1fr) minmax(180px,2fr) 90px 100px minmax(120px,1.2fr) 130px; }
+  .s2mrow.head { border-top:0; font-size:12px; color:var(--muted); text-transform:uppercase; letter-spacing:.05em; }
+  .s2mrow .dot { justify-self:center; }
+  .s2mrow.up .dot { background:var(--green); box-shadow:0 0 6px var(--green); }
+  .s2mrow.down .dot { background:var(--red); }
+  .s2merr { color:var(--red); font-size:12px; overflow-wrap:anywhere; }
+  @media (max-width:720px) {
+    .s2mrow { grid-template-columns:14px 1fr auto; }
+    .s2mrow.head { display:none; }
+    .s2mrow > .s2m-url, .s2mrow > .s2m-frames, .s2mrow > .s2m-age, .s2mrow > .s2m-det { grid-column:2; }
+  }
+  #inspect { display:none; margin-top:16px; background:var(--card); border-radius:10px; padding:12px; }
+  .insphead { display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin-bottom:8px; }
+  .insphead b { margin-right:auto; }
+  .insphead input { flex:0 1 220px; }
+  .insphead button { border:1px solid var(--line); }
+  #inspLog { height:55vh; overflow:auto; background:var(--bg); border:1px solid var(--line); border-radius:6px;
+             font:12px/1.45 ui-monospace, Menlo, monospace; padding:6px 8px; }
+  .fl { white-space:pre-wrap; word-break:break-all; border-bottom:1px solid rgba(255,255,255,.04); padding:2px 0; }
+  .fl .t { color:var(--muted); } .fl .k { color:var(--accent); font-weight:600; }
+  .fl.bad .k { color:var(--red); } .fl.sys { color:var(--yellow); }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>Network Status</h1>
+    <div class="tabs">
+      <button class="tab on" data-tab="status">Status</button>
+      <button class="tab" data-tab="map">Map</button>
+      <button class="tab" data-tab="s2m">S2M</button>
+    </div>
+    <div class="summary" id="summary"></div>
+  </header>
+  <div class="err" id="err">Lost connection to monitor.py. Is it still running?</div>
+
+  <!-- STATUS VIEW -->
+  <div id="statusView">
+    <form id="form" autocomplete="off">
+      <input id="f-name" placeholder="Label (e.g. AS9 Radio)" required>
+      <input id="f-ip" placeholder="IP address or hostname" required>
+      <input id="f-group" placeholder="Group (e.g. Radios, Cameras)" list="groups">
+      <datalist id="groups"></datalist>
+      <input id="f-lat" class="coord" placeholder="Lat (optional)">
+      <input id="f-lon" class="coord" placeholder="Lon (optional)">
+      <button class="primary" id="f-submit">Add device</button>
+      <div class="formmsg" id="f-msg"></div>
+    </form>
+    <div id="groupsOut"></div>
+  </div>
+
+  <!-- S2M VIEW: sensors the translator pulls from, plus a live raw-stream inspector -->
+  <div id="s2mView">
+    <div class="s2mbar"><span id="s2mState">Connecting to s2m…</span></div>
+    <form id="s2mForm" autocomplete="off">
+      <select id="s2m-pick" title="Fill from a sensor on the Status tab"><option value="">Pick a sensor from Status…</option></select>
+      <input id="s2m-name" placeholder="Name (letters, digits, - _)" required>
+      <input id="s2m-url" placeholder="ws://10.2.60.x:8888/api/v2" required>
+      <label class="chk"><input type="checkbox" id="s2m-filtered" checked> Drones only</label>
+      <button class="primary">Add sensor</button>
+      <div class="formmsg" id="s2m-msg"></div>
+    </form>
+    <h2>Translator sensors</h2>
+    <div class="list" id="s2mList"></div>
+    <div id="inspect">
+      <div class="insphead">
+        <b id="inspTitle"></b>
+        <input id="inspFilter" placeholder="Filter (stream, command or text)">
+        <button class="ghost" id="inspPause">Pause</button>
+        <button class="ghost" id="inspClear">Clear</button>
+        <button class="ghost" id="inspClose">Close</button>
+      </div>
+      <div id="inspLog"></div>
+    </div>
+  </div>
+
+  <!-- MAP VIEW -->
+  <div id="mapView">
+    <div class="maptools">
+      <button class="ghost" id="refreshGps" title="Re-sample each sensor's GPS (10 readings averaged) and lock it">↻ Refresh sensor GPS</button>
+      <span class="legend"><span class="lg circle"></span> Radio <span class="lg square"></span> Sensor ▲ CoT track</span>
+      <span id="trackcount" class="mapmsg"></span>
+      <span id="gpsmsg" class="mapmsg"></span>
+    </div>
+    <div id="map"></div>
+    <p class="mapnote" id="mapnote"></p>
+  </div>
+</div>
+<script>
+const LABEL = { green:"Steady", yellow:"Packet drops", red:"Offline", pending:"Checking…" };
+const COLOR = { green:"#22c55e", yellow:"#eab308", red:"#ef4444", pending:"#64748b" };
+const $ = id => document.getElementById(id);
+const esc = s => String(s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+let last = [];
+let editing = null;  // IP of the row currently open for editing
+
+// ---------- shared cells ----------
+function ipLink(d) {
+  const g = d.group.toLowerCase();
+  if (g.startsWith("sensor")) return `http://${d.ip}:8080`;
+  if (g.startsWith("radio")) return `http://${d.ip}`;
+  return null;
+}
+function ipCell(d) {
+  const url = ipLink(d);
+  return url
+    ? `<a class="ip" href="${esc(url)}" target="_blank" rel="noopener" title="Open ${esc(url)}">${esc(d.ip)}</a>`
+    : `<span class="ip">${esc(d.ip)}</span>`;
+}
+function pinCell(d) {
+  if (!d.location) return "";
+  const { lat, lon, source } = d.location;
+  const cls = source === "gps" ? "pin" : "pin manual";
+  const tag = source === "gps" ? "GPS" : "set";
+  return `<a class="${cls}" data-focus="${esc(d.ip)}" title="Show on map (${tag})">📍 ${lat.toFixed(5)}, ${lon.toFixed(5)}</a>`;
+}
+function powerRank(d) {
+  const p = d.power;
+  if (!p) return 1e6;
+  return p.battery_pct != null ? p.battery_pct : 1e5;
+}
+function powerCell(d) {
+  // Sensors have no battery; use this column for mic-array health instead.
+  if (d.sensor && d.sensor.health) {
+    const h = d.sensor.health;
+    const cls = h === "good" ? "ok" : (h === "degraded" || h === "calculating" || h === "incomplete") ? "mid" : "low";
+    const tip = esc([d.sensor.serial && "S/N " + d.sensor.serial, d.sensor.part].filter(Boolean).join(" · "));
+    return `<span class="pwr ${cls}" title="${tip}">${esc(h)}</span>`;
+  }
+  const p = d.power;
+  if (!p) return `<span class="pwr muted">–</span>`;
+  const tip = esc(`${p.display}${p.voltage ? " · " + p.voltage : ""}`);
+  if (p.battery_pct != null) {
+    const cls = p.battery_pct < 25 ? "low" : p.battery_pct < 50 ? "mid" : "bat";
+    return `<span class="pwr num ${cls}" title="${tip}">🔋 ${Math.round(p.battery_pct)}%</span>`;
+  }
+  if (/eliminator/i.test(p.display)) return `<span class="pwr muted" title="${tip}">Wall</span>`;
+  return `<span class="pwr muted" title="${tip}">${esc(p.display || p.voltage || "–")}</span>`;
+}
+
+// Small line under a sensor's name: version + detection mode.
+function sensorLine(d) {
+  const s = d.sensor;
+  if (!s) return "";
+  const bits = [];
+  if (s.version) bits.push("v" + esc(s.version.split("-")[0]));
+  if (s.mode) {
+    const off = /no processing/i.test(s.mode);
+    bits.push(`<span class="${off ? "mode-off" : "mode-on"}">${esc(s.mode)}</span>`);
+  }
+  return bits.length ? `<span class="subline" title="${esc(s.version || "")}">${bits.join(" · ")}</span>` : "";
+}
+
+// ---------- status list ----------
+function row(d) {
+  if (d.ip === editing) {
+    const lat = d.location && d.location.source === "manual" ? d.location.lat : (d.lat ?? "");
+    const lon = d.location && d.location.source === "manual" ? d.location.lon : (d.lon ?? "");
+    return `<form class="row" data-orig="${esc(d.ip)}">
+      <input name="name" value="${esc(d.name)}" placeholder="Label" required>
+      <input name="ip" value="${esc(d.ip)}" placeholder="IP address" required>
+      <input name="group" value="${esc(d.group)}" placeholder="Group" list="groups">
+      <input name="lat" class="coord" value="${lat}" placeholder="Lat">
+      <input name="lon" class="coord" value="${lon}" placeholder="Lon">
+      <div class="editbtns"><button class="primary">Save</button>
+        <button class="ghost" type="button" data-cancel>Cancel</button></div>
+      <div class="formmsg"></div>
+    </form>`;
+  }
+  const tail = d.status === "red"
+    ? `<span class="lat muted">Last seen ${d.last_ok_ago == null ? "never" : d.last_ok_ago + "s ago"}</span>`
+    : `<span class="lat num">${d.latency_ms == null ? "–" : d.latency_ms.toFixed(1) + " ms"}</span>`;
+  return `<div class="row ${d.status}">
+    <span class="dot"></span>
+    <span class="name">${esc(d.name)}${sensorLine(d)}${pinCell(d)}</span>
+    ${ipCell(d)}
+    <span class="stat muted">${LABEL[d.status]}</span>
+    <span class="loss num">${d.loss_pct ?? "–"}%</span>
+    ${tail}
+    ${powerCell(d)}
+    <span class="actions">
+      <button data-edit="${esc(d.ip)}" title="Edit label, IP, group, coordinates">Edit</button>
+      <button data-del="${esc(d.ip)}" title="Remove">✕</button>
+    </span>
+  </div>`;
+}
+
+const COLS = [["name","Name"],["ip","IP"],["status","Status"],["loss","Loss"],["latency","Latency"],["power","Power"]];
+const SEVERITY = { red:0, yellow:1, pending:2, green:3 };
+let sort = { key:null, dir:1 };
+try { sort = JSON.parse(localStorage.getItem("sort")) || sort; } catch (e) {}
+
+const ipNum = ip => /^\d+(\.\d+){3}$/.test(ip)
+  ? ip.split(".").reduce((n, o) => n * 256 + +o, 0) : null;
+const SORTERS = {
+  name: (a, b) => a.name.localeCompare(b.name, undefined, { numeric:true, sensitivity:"base" }),
+  ip: (a, b) => {
+    const x = ipNum(a.ip), y = ipNum(b.ip);
+    return x != null && y != null ? x - y : a.ip.localeCompare(b.ip);
+  },
+  status: (a, b) => SEVERITY[a.status] - SEVERITY[b.status],
+  loss: (a, b) => (a.loss_pct ?? -1) - (b.loss_pct ?? -1),
+  latency: (a, b) => (a.latency_ms ?? Infinity) - (b.latency_ms ?? Infinity),
+  power: (a, b) => powerRank(a) - powerRank(b),
+};
+function sorted(list) {
+  if (!sort.key) return list;
+  return [...list].sort((a, b) => sort.dir * SORTERS[sort.key](a, b) || SORTERS.name(a, b));
+}
+function head() {
+  const cols = COLS.map(([k, label]) => {
+    const arrow = sort.key === k ? (sort.dir > 0 ? " ▲" : " ▼") : "";
+    return `<button class="sort${sort.key === k ? " on" : ""}" data-sort="${k}">${label}${arrow}</button>`;
+  }).join("");
+  return `<div class="row head"><span></span>${cols}<span></span></div>`;
+}
+function render(data, force) {
+  last = data;
+  const n = s => data.filter(d => d.status === s).length;
+  $("summary").innerHTML = `<b>${n("green")}</b> up · <b>${n("yellow")}</b> dropping · <b>${n("red")}</b> offline`;
+  const groups = [...new Set(data.map(d => d.group))];
+  $("groups").innerHTML = groups.map(g => `<option value="${esc(g)}">`).join("");
+  if (!(editing && !force)) {  // don't wipe an open edit form while typing
+    $("groupsOut").innerHTML = data.length ? groups.map(g => `
+      <h2>${esc(g)}</h2>
+      <div class="list">${head()}${sorted(data.filter(d => d.group === g)).map(row).join("")}</div>`).join("")
+      : `<p class="empty">No devices yet. Add one above.</p>`;
+  }
+  if (mapReady) updateMarkers(data);
+}
+
+async function tick(force) {
+  try {
+    const data = await (await fetch("/api/status")).json();
+    let tr = [];
+    try { tr = await (await fetch("/api/tracks")).json(); } catch (e) {}
+    computeMatches(data, tr);         // must run before render so the map hides covered devices
+    render(data, force);
+    if (mapReady) updateTracks(tr);
+    $("err").style.display = "none";
+  } catch (e) { $("err").style.display = "block"; }
+}
+async function save(body) {
+  const r = await fetch("/api/devices", { method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body) });
+  return r.ok ? null : ((await r.json()).error || "Could not save");
+}
+
+$("form").addEventListener("submit", async e => {
+  e.preventDefault();
+  const err = await save({ name:$("f-name").value, ip:$("f-ip").value, group:$("f-group").value,
+                           lat:$("f-lat").value, lon:$("f-lon").value });
+  if (err) { $("f-msg").textContent = err; return; }
+  $("form").reset(); $("f-msg").textContent = "";
+  tick(true);
+});
+$("groupsOut").addEventListener("submit", async e => {
+  e.preventDefault();
+  const f = e.target, v = Object.fromEntries(new FormData(f));
+  const err = await save({ ...v, orig_ip:f.dataset.orig });
+  if (err) { f.querySelector(".formmsg").textContent = err; return; }
+  editing = null;
+  tick(true);
+});
+$("groupsOut").addEventListener("click", async e => {
+  const t = e.target, del = t.dataset.del, edit = t.dataset.edit, focus = t.dataset.focus;
+  if (del) {
+    const d = last.find(x => x.ip === del);
+    if (!confirm(`Stop tracking ${d ? d.name : del} (${del})?`)) return;
+    await fetch("/api/devices?ip=" + encodeURIComponent(del), { method:"DELETE" });
+    tick(true);
+  } else if (edit) {
+    editing = edit;
+    render(last, true);
+    $("groupsOut").querySelector("form.row input[name=ip]").focus();
+  } else if (focus) {
+    e.preventDefault();
+    focusOnMap(focus);
+  } else if (t.dataset.sort) {
+    const k = t.dataset.sort;
+    if (sort.key !== k) sort = { key:k, dir:1 };
+    else if (sort.dir > 0) sort.dir = -1;
+    else sort = { key:null, dir:1 };
+    try { localStorage.setItem("sort", JSON.stringify(sort)); } catch (e) {}
+    render(last, true);
+  } else if ("cancel" in t.dataset) {
+    editing = null;
+    render(last, true);
+  }
+});
+
+// ---------- map ----------
+let map = null, mapReady = false, markers = {}, fitted = false;
+// Tile layers. URLs centralized so they can later point at a local /tiles cache.
+function baseLayers() {
+  return {
+    "OpenStreetMap": L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png",
+      { maxZoom:19, attribution:"© OpenStreetMap contributors" }),
+    "Topographic": L.tileLayer("https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png",
+      { maxZoom:17, attribution:"© OpenTopoMap (CC-BY-SA)" }),
+    "Satellite": L.tileLayer(
+      "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+      { maxZoom:19, attribution:"Imagery © Esri" }),
+  };
+}
+function initMap() {
+  if (mapReady) return;
+  map = L.map("map", { worldCopyJump:true }).setView([39.5, -98.35], 4);  // US fallback
+  const layers = baseLayers();
+  layers["OpenStreetMap"].addTo(map);
+  L.control.layers(layers, null, { collapsed:false }).addTo(map);
+  mapReady = true;
+  updateMarkers(last);
+}
+function located(data) { return data.filter(d => d.location); }
+function shapeOf(d) { return d.group.toLowerCase().startsWith("sensor") ? "square" : "circle"; }
+function markerIcon(d) {
+  const color = COLOR[d.status] || COLOR.pending;
+  return L.divIcon({ className:"", iconSize:[18,18], iconAnchor:[9,9],
+    html:`<span class="mk ${shapeOf(d)}" style="background:${color}"></span>` });
+}
+function updateMarkers(data) {
+  if (!mapReady) return;
+  const present = new Set();
+  for (const d of located(data)) {
+    if (coveredIps.has(d.ip)) continue;  // a CoT track already represents this node
+    present.add(d.ip);
+    const { lat, lon } = d.location;
+    const batt = d.power && d.power.battery_pct != null ? ` · 🔋 ${Math.round(d.power.battery_pct)}%` : "";
+    const url = ipLink(d);
+    const portal = url
+      ? `<br><a class="portal" href="${esc(url)}" target="_blank" rel="noopener">Open node portal ↗</a>`
+      : "";
+    const popup = `<b>${esc(d.name)}</b><br>${esc(d.ip)}<br>${LABEL[d.status]}${batt}`
+      + `<br><span style="color:#888">${lat.toFixed(5)}, ${lon.toFixed(5)} (${d.location.source})</span>`
+      + portal;
+    const sig = `${d.status}|${shapeOf(d)}`;
+    let m = markers[d.ip];
+    if (!m) {
+      m = markers[d.ip] = L.marker([lat, lon], { icon:markerIcon(d) }).addTo(map);
+      m.bindTooltip("", { permanent:true, direction:"top", offset:[0,-8], className:"mklabel" });
+    }
+    m.setLatLng([lat, lon]);
+    if (m._sig !== sig) { m.setIcon(markerIcon(d)); m._sig = sig; }
+    if (m._lbl !== d.name) { m.setTooltipContent(esc(d.name)); m._lbl = d.name; }
+    m.bindPopup(popup);
+  }
+  for (const ip of Object.keys(markers)) {
+    if (!present.has(ip)) { map.removeLayer(markers[ip]); delete markers[ip]; }
+  }
+  const note = located(data).length;
+  $("mapnote").textContent = note
+    ? `${note} device${note>1?"s":""} plotted. Sensors use their locked GPS (↻ Refresh re-samples 10 readings); radios use a live fix when they have one, else coordinates you set (Edit on the Status tab).`
+    : "No device has coordinates yet. Click ↻ Refresh sensor GPS to sample sensors, or set a radio location: Status tab → Edit → Lat/Lon.";
+  // Fit only once the container actually has a size, or bounds come out wrong.
+  if (!fitted && note && map.getSize().x > 0) {
+    const g = L.featureGroup(Object.values(markers));
+    map.fitBounds(g.getBounds().pad(0.25), { maxZoom:16 });
+    fitted = true;
+  }
+}
+// ---- live CoT tracks (from the mesh) ----
+const AFFIL_COLOR = { friendly:"#3b82f6", hostile:"#ef4444", neutral:"#22c55e",
+  unknown:"#eab308", suspect:"#f59e0b", pending:"#9ca3af",
+  assumedfriend:"#3b82f6", joker:"#ef4444", faker:"#ef4444" };
+let trackMarkers = {};
+let coveredIps = new Set();  // devices covered by a matching CoT track (hidden on map)
+
+function distM(la1, lo1, la2, lo2) {
+  const R = 6371000, r = Math.PI / 180;
+  const dla = (la2 - la1) * r, dlo = (lo2 - lo1) * r;
+  const a = Math.sin(dla/2)**2 + Math.cos(la1*r)*Math.cos(la2*r)*Math.sin(dlo/2)**2;
+  return 2 * R * Math.asin(Math.sqrt(a));
+}
+// Match each CoT track to the nearest located device (<=50 m). A match means
+// they are the same node: hide our device marker, relabel the track with our
+// custom name, and give the track the device's portal link.
+function computeMatches(devices, tracks) {
+  coveredIps = new Set();
+  const located = devices.filter(d => d.location);
+  for (const t of tracks) {
+    let best = null, bestM = 50;
+    for (const d of located) {
+      const m = distM(t.lat, t.lon, d.location.lat, d.location.lon);
+      if (m < bestM) { bestM = m; best = d; }
+    }
+    if (best) { t._devName = best.name; t._portal = ipLink(best); coveredIps.add(best.ip); }
+    else { t._devName = null; t._portal = null; }
+  }
+}
+
+function trackIcon(t) {
+  const c = AFFIL_COLOR[t.affil] || "#eab308";
+  if (t.dim === "air") {
+    const rot = t.course != null ? `transform:rotate(${t.course}deg)` : "";
+    return L.divIcon({ className:"", iconSize:[20,20], iconAnchor:[10,10],
+      html:`<svg width="20" height="20" style="${rot}"><polygon points="10,1 17,18 3,18" fill="${c}" stroke="#fff" stroke-width="1.5"/></svg>` });
+  }
+  if (t.dim === "sea")
+    return L.divIcon({ className:"", iconSize:[16,16], iconAnchor:[8,8],
+      html:`<svg width="16" height="16"><polygon points="8,1 15,8 8,15 1,8" fill="${c}" stroke="#fff" stroke-width="1.5"/></svg>` });
+  if (t.dim === "ground")
+    return L.divIcon({ className:"", iconSize:[15,15], iconAnchor:[7.5,7.5],
+      html:`<svg width="15" height="15"><rect x="1.5" y="1.5" width="12" height="12" fill="${c}" stroke="#fff" stroke-width="1.5"/></svg>` });
+  return L.divIcon({ className:"", iconSize:[15,15], iconAnchor:[7.5,7.5],
+    html:`<svg width="15" height="15"><circle cx="7.5" cy="7.5" r="6" fill="${c}" stroke="#fff" stroke-width="1.5"/></svg>` });
+}
+function updateTracks(data) {
+  if (!mapReady) return;
+  const present = new Set();
+  for (const t of data) {
+    present.add(t.uid);
+    const sig = `${t.affil}|${t.dim}|${Math.round(t.course ?? -1)}`;
+    let m = trackMarkers[t.uid];
+    if (!m) {
+      m = trackMarkers[t.uid] = L.marker([t.lat, t.lon], { icon:trackIcon(t), zIndexOffset:1000 }).addTo(map);
+      m.bindTooltip("", { permanent:true, direction:"right", offset:[9,0], className:"mklabel trklabel" });
+    }
+    m.setLatLng([t.lat, t.lon]);
+    if (m._sig !== sig) { m.setIcon(trackIcon(t)); m._sig = sig; }
+    const label = t._devName || t.name;  // prefer our custom name over the TAK serial
+    if (m._lbl !== label) { m.setTooltipContent(esc(label)); m._lbl = label; }
+    const kn = t.speed != null ? ` · ${(t.speed * 1.94384).toFixed(0)} kn` : "";
+    const hdg = t.course != null ? `<br>hdg ${Math.round(t.course)}°${kn}` : "";
+    const alt = t.hae ? `<br>alt ${Math.round(t.hae)} m` : "";
+    const portal = t._portal
+      ? `<br><a class="portal" href="${esc(t._portal)}" target="_blank" rel="noopener">Open node portal ↗</a>`
+      : "";
+    const sub = t._devName ? `${esc(t.name)} · ${esc(t.type)}` : esc(t.type);
+    m.bindPopup(`<b>${esc(label)}</b><br><span style="color:#888">${sub}</span>`
+      + `<br>${t.affil} ${t.dim}${hdg}${alt}${portal}`);
+  }
+  for (const uid of Object.keys(trackMarkers)) {
+    if (!present.has(uid)) { map.removeLayer(trackMarkers[uid]); delete trackMarkers[uid]; }
+  }
+  $("trackcount").textContent = data.length ? `${data.length} live CoT track${data.length>1?"s":""}` : "";
+}
+
+function focusOnMap(ip) {
+  showTab("map");
+  const d = last.find(x => x.ip === ip);
+  if (!d || !d.location) return;
+  map.setView([d.location.lat, d.location.lon], 16);
+  const m = markers[ip];
+  if (m) m.openPopup();
+}
+
+// ---------- tabs ----------
+function showTab(name) {
+  const onMap = name === "map";
+  // Explicit block (not ""): #mapView has display:none in CSS, and clearing the
+  // inline style would let that CSS keep it hidden.
+  $("statusView").style.display = name === "status" ? "block" : "none";
+  $("mapView").style.display = onMap ? "block" : "none";
+  $("s2mView").style.display = name === "s2m" ? "block" : "none";
+  if (name === "s2m") s2mTick();
+  document.querySelectorAll(".tab").forEach(t => t.classList.toggle("on", t.dataset.tab === name));
+  try { localStorage.setItem("tab", name); } catch (e) {}
+  if (onMap) {
+    initMap();
+    // container just became visible: give it a size, then (re)draw + fit.
+    requestAnimationFrame(() => { map.invalidateSize(); updateMarkers(last); });
+  }
+}
+document.querySelector(".tabs").addEventListener("click", e => {
+  if (e.target.dataset.tab) showTab(e.target.dataset.tab);
+});
+
+$("refreshGps").addEventListener("click", async () => {
+  const btn = $("refreshGps");
+  btn.disabled = true;
+  $("gpsmsg").textContent = "Sampling sensor GPS (10 readings each)…";
+  try {
+    const r = await fetch("/api/sample-gps", { method:"POST" });
+    const j = await r.json();
+    if (!r.ok) throw new Error(j.error || "failed");
+    fitted = false;  // allow a re-fit to include newly placed sensors
+    await tick(true);
+    $("gpsmsg").textContent = `Locked ${j.located} of ${j.sampled} sensor${j.sampled===1?"":"s"}.`;
+  } catch (e) {
+    $("gpsmsg").textContent = "Refresh failed: " + e.message;
+  } finally {
+    btn.disabled = false;
+    setTimeout(() => { $("gpsmsg").textContent = ""; }, 6000);
+  }
+});
+
+// ---------- S2M tab ----------
+let s2mNodes = [];
+let insp = null;  // { name, es, paused }
+const INSP_MAX = 500;
+
+function ago(iso) {
+  if (!iso) return "never";
+  const s = Math.max(0, (Date.now() - Date.parse(iso)) / 1000);
+  return s < 1 ? "now" : s < 120 ? `${s.toFixed(0)}s ago` : `${(s/60).toFixed(0)}m ago`;
+}
+
+function s2mRender() {
+  const rows = s2mNodes.map(n => {
+    const st = n.status, up = st.connected;
+    return `<div class="s2mrow ${up ? "up" : "down"}">
+      <span class="dot" title="${up ? "Connected" : "Disconnected"}"></span>
+      <span class="name">${esc(n.name)}${n.filtered ? "" : '<span class="subline">all labels</span>'}</span>
+      <span class="ip s2m-url">${esc(n.url)}${!up && st.last_error ? `<span class="s2merr">${esc(st.last_error)}</span>` : ""}</span>
+      <span class="num s2m-frames">${st.frames} frames</span>
+      <span class="muted s2m-age">${ago(st.last_frame)}</span>
+      <span class="muted s2m-det">${st.detectors.length ? esc(st.detectors.join(", ")) : "no detectors"}</span>
+      <span class="actions"><button data-insp="${esc(n.name)}">Inspect</button><button data-rm="${esc(n.name)}">Remove</button></span>
+    </div>`;
+  }).join("");
+  $("s2mList").innerHTML = s2mNodes.length
+    ? `<div class="s2mrow head"><span></span><span>Name</span><span>WebSocket</span><span>Frames</span><span>Last frame</span><span>Detectors</span><span></span></div>` + rows
+    : `<div class="s2mrow"><span></span><span class="muted">No sensors registered. Add one above.</span></div>`;
+}
+
+function s2mFillPicker() {
+  const sel = $("s2m-pick"), cur = sel.value;
+  const sensors = last.filter(d => d.group.toLowerCase().startsWith("sensor"));
+  sel.innerHTML = '<option value="">Pick a sensor from Status…</option>' +
+    sensors.map(d => `<option value="${esc(d.ip)}">${esc(d.name)} (${esc(d.ip)})</option>`).join("");
+  sel.value = cur;
+}
+
+async function s2mTick() {
+  if ($("s2mView").style.display !== "block") return;
+  s2mFillPicker();
+  try {
+    const r = await fetch("/api/s2m/nodes");
+    const j = await r.json();
+    if (!r.ok) throw new Error(j.error || r.status);
+    s2mNodes = j;
+    $("s2mState").textContent = `s2m translator running. ${j.filter(n => n.status.connected).length} of ${j.length} sensors connected.`;
+  } catch (e) {
+    $("s2mState").textContent = "s2m translator not reachable: " + e.message;
+    s2mNodes = [];
+  }
+  s2mRender();
+}
+
+$("s2m-pick").addEventListener("change", e => {
+  const d = last.find(x => x.ip === e.target.value);
+  if (!d) return;
+  $("s2m-name").value = d.name.replace(/[^A-Za-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40);
+  $("s2m-url").value = `ws://${d.ip}:8888/api/v2`;
+});
+
+$("s2mForm").addEventListener("submit", async e => {
+  e.preventDefault();
+  $("s2m-msg").textContent = "";
+  const body = { name: $("s2m-name").value.trim(), url: $("s2m-url").value.trim(), filtered: $("s2m-filtered").checked };
+  try {
+    const r = await fetch("/api/s2m/nodes", { method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body) });
+    const j = await r.json();
+    if (!r.ok) throw new Error(j.error || r.status);
+    $("s2mForm").reset();
+    await s2mTick();
+  } catch (err) {
+    $("s2m-msg").textContent = err.message;
+  }
+});
+
+$("s2mList").addEventListener("click", async e => {
+  const rm = e.target.dataset.rm, ins = e.target.dataset.insp;
+  if (rm && confirm(`Stop pulling from ${rm} and remove it from the translator?`)) {
+    if (insp && insp.name === rm) inspStop();
+    await fetch("/api/s2m/nodes/" + encodeURIComponent(rm), { method:"DELETE" });
+    await s2mTick();
+  }
+  if (ins) inspStart(ins);
+});
+
+function inspLine(cls, html) {
+  const log = $("inspLog");
+  const div = document.createElement("div");
+  div.className = "fl " + cls;
+  div.innerHTML = html;
+  const f = $("inspFilter").value.trim().toLowerCase();
+  if (f && !div.textContent.toLowerCase().includes(f)) div.style.display = "none";
+  const stick = log.scrollTop + log.clientHeight >= log.scrollHeight - 4;
+  log.appendChild(div);
+  while (log.childElementCount > INSP_MAX) log.firstChild.remove();
+  if (stick) log.scrollTop = log.scrollHeight;
+}
+
+function inspStart(name) {
+  inspStop();
+  $("inspect").style.display = "block";
+  $("inspTitle").textContent = `Live WebSocket stream: ${name}`;
+  $("inspLog").innerHTML = "";
+  $("inspPause").textContent = "Pause";
+  const es = new EventSource("/api/s2m/nodes/" + encodeURIComponent(name) + "/stream");
+  insp = { name, es, paused: false };
+  es.onopen = () => inspLine("sys", "connected, waiting for frames…");
+  es.onmessage = ev => {
+    if (insp.paused) return;
+    let f;
+    try { f = JSON.parse(ev.data); } catch (e) { return; }
+    const m = f.msg || {}, key = m.stream || m.command || "?";
+    const t = new Date(f.recv).toISOString().slice(11, 23);
+    inspLine(m.ok === false ? "bad" : "", `<span class="t">${t}</span> <span class="k">${esc(key)}</span> ${esc(JSON.stringify(m.data ?? m.error ?? m))}`);
+  };
+  es.addEventListener("lagged", ev => inspLine("sys", `viewer fell behind, skipped ${esc(ev.data)} frames`));
+  es.onerror = () => inspLine("sys", "stream interrupted, retrying…");
+  $("inspect").scrollIntoView({ behavior:"smooth" });
+}
+
+function inspStop() {
+  if (insp) insp.es.close();
+  insp = null;
+  $("inspect").style.display = "none";
+}
+
+$("inspClose").addEventListener("click", inspStop);
+$("inspClear").addEventListener("click", () => { $("inspLog").innerHTML = ""; });
+$("inspPause").addEventListener("click", () => {
+  if (!insp) return;
+  insp.paused = !insp.paused;
+  $("inspPause").textContent = insp.paused ? "Resume" : "Pause";
+});
+$("inspFilter").addEventListener("input", () => {
+  const f = $("inspFilter").value.trim().toLowerCase();
+  for (const div of $("inspLog").children) div.style.display = !f || div.textContent.toLowerCase().includes(f) ? "" : "none";
+});
+setInterval(s2mTick, 2000);
+
+let startTab = "status";
+try { startTab = localStorage.getItem("tab") || "status"; } catch (e) {}
+showTab(startTab);
+tick();
+setInterval(tick, 1000);
+</script>
+</body>
+</html>

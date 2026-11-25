@@ -1,0 +1,8 @@
+/target
+s2m.toml
+*.jsonl
+!samples/*.jsonl
+nodes.json
+nodes.json.tmp
+/logs
+.DS_Store

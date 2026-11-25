@@ -1,0 +1,120 @@
+mod api;
+mod config;
+mod cot;
+mod cue;
+mod geo;
+mod ingest;
+mod output;
+mod registry;
+mod squarehead;
+mod translate;
+
+use anyhow::Result;
+use clap::Parser;
+use ingest::Frame;
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::Arc;
+use tokio::sync::{broadcast, mpsc};
+use tracing::info;
+
+/// SquareHead array server to MEDUSA C2 translator (CoT + REST JSON).
+#[derive(Parser)]
+struct Args {
+    /// TOML config file.
+    #[arg(short, long, default_value = "s2m.toml")]
+    config: PathBuf,
+    /// Replay a recorded JSONL file instead of connecting to nodes.
+    #[arg(long)]
+    replay: Option<PathBuf>,
+    /// Replay speed multiplier (0 = as fast as possible).
+    #[arg(long, default_value_t = 1.0)]
+    speed: f64,
+    /// Append every raw inbound frame to this JSONL file.
+    #[arg(long)]
+    record: Option<PathBuf>,
+    /// Print each output event as JSON to stdout.
+    #[arg(long)]
+    print: bool,
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
+        .with_writer(std::io::stderr)
+        .init();
+    let args = Args::parse();
+    let mut cfg = config::load(&args.config)?;
+
+    let cot = match cfg.cot.take() {
+        Some(c) => Some(output::CotOut::new(c).await?),
+        None => None,
+    };
+    let rest = cfg.rest.take().map(output::RestOut::new);
+    let mut record = match &args.record {
+        Some(p) => Some(std::io::BufWriter::new(std::fs::OpenOptions::new().create(true).append(true).open(p)?)),
+        None => None,
+    };
+
+    let (tx, mut rx) = mpsc::channel::<Frame>(1024);
+    let reg = match &args.replay {
+        Some(path) => {
+            // Replay: registry is listed but not connected, so give it its own
+            // unused channel; the pipeline then ends when the replay ends.
+            let (dummy_tx, _) = mpsc::channel(1);
+            let reg = registry::Registry::load(cfg.nodes_file.clone(), false, dummy_tx)?;
+            let path = path.clone();
+            let speed = args.speed;
+            tokio::spawn(async move {
+                if let Err(e) = ingest::replay(&path, speed, tx).await {
+                    tracing::error!("replay: {e:#}");
+                }
+            });
+            reg
+        }
+        None => registry::Registry::load(cfg.nodes_file.clone(), true, tx)?,
+    };
+    let mut translator = translate::Translator::new(&cfg, reg.clone());
+
+    // Raw frames fan out to dashboard stream viewers.
+    let (frames_tx, _) = broadcast::channel::<Arc<Frame>>(1024);
+    let cues = api::Cues::default();
+    {
+        let (bind, reg, frames_tx, cues) = (cfg.api.bind.clone(), reg.clone(), frames_tx.clone(), cues.clone());
+        tokio::spawn(async move {
+            if let Err(e) = api::serve(bind, reg, frames_tx, cues).await {
+                tracing::error!("API: {e:#}");
+            }
+        });
+    }
+
+    loop {
+        let frame = tokio::select! {
+            f = rx.recv() => match f { Some(f) => f, None => break },
+            _ = tokio::signal::ctrl_c() => { info!("shutting down"); break }
+        };
+        if let Some(w) = record.as_mut() {
+            serde_json::to_writer(&mut *w, &frame)?;
+            w.write_all(b"\n")?;
+            w.flush()?;
+        }
+        let events = translator.handle(&frame);
+        let _ = frames_tx.send(Arc::new(frame)); // Err only means no viewers
+        for ev in events {
+            if let translate::Event::Cue(c) = &ev {
+                cues.put(c);
+            }
+            if args.print {
+                println!("{}", output::rest_body(&ev));
+            }
+            if let Some(c) = &cot {
+                c.send(&ev).await;
+            }
+            if let Some(r) = &rest {
+                r.send(&ev);
+            }
+        }
+    }
+    Ok(())
+}
