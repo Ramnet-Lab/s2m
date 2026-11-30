@@ -4,9 +4,9 @@ use std::path::{Path, PathBuf};
 
 #[derive(Debug, Deserialize)]
 pub struct Config {
-    /// Sensor registry (JSON), managed through the API / dashboard.
-    #[serde(default = "default_nodes_file")]
-    pub nodes_file: PathBuf,
+    /// Which sensors to pull from: the dashboard's device list.
+    #[serde(default)]
+    pub sensors: SensorsCfg,
     #[serde(default)]
     pub api: ApiCfg,
     #[serde(default)]
@@ -22,6 +22,37 @@ pub struct Config {
     pub medusa: Option<MedusaCfg>,
 }
 
+/// Sensors come from the dashboard's device list (`devices.json`): every
+/// device whose group starts with `group` is pulled from at
+/// `ws://{ip}:{port}{path}`. The file is re-read when it changes.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct SensorsCfg {
+    /// Relative paths are taken from the config file's directory.
+    pub devices_file: PathBuf,
+    /// Case-insensitive prefix of the device group, as the dashboard uses.
+    pub group: String,
+    pub port: u16,
+    pub path: String,
+    /// SquareHead `filtered` flag: true = only 'drone' labelled candidates.
+    pub filtered: bool,
+    /// How often to check the file for changes, seconds.
+    pub poll_s: f64,
+}
+
+impl Default for SensorsCfg {
+    fn default() -> Self {
+        Self {
+            devices_file: "dashboard/devices.json".into(),
+            group: "sensor".into(),
+            port: 8888,
+            path: "/api/v2".into(),
+            filtered: true,
+            poll_s: 5.0,
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub struct ApiCfg {
     /// Local HTTP API for the dashboard. Keep on loopback unless needed.
@@ -34,7 +65,7 @@ impl Default for ApiCfg {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NodeCfg {
     /// Short name, used in track UIDs. Must be unique.
     pub name: String,
@@ -51,7 +82,7 @@ pub struct NodeCfg {
     pub position: Option<PositionCfg>,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct PositionCfg {
     pub lat: f64,
     pub lon: f64,
@@ -59,17 +90,38 @@ pub struct PositionCfg {
     pub hae: f64,
 }
 
-/// Fallback range used until DetectorRangeEstimate is decoded.
+/// Range for single-array tracks (a bearing has none). From the array's own
+/// range model (DetectorRangeEstimate) when `use_estimate` and a recent model
+/// covers the direction; otherwise the fixed `assumed_m`.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
 pub struct RangeCfg {
     pub assumed_m: f64,
     /// Horizontal error reported with an assumed-range point.
     pub ce_m: f64,
+    pub use_estimate: bool,
+    /// The point goes where detection probability falls to this.
+    pub point_p: f64,
+    /// The search box ends where it falls to this (0 = the model's last distance).
+    pub max_p: f64,
+    /// Range spread used for the point's error: half the distance between
+    /// these two probabilities.
+    pub spread_p: [f64; 2],
+    /// Ignore a node's model older than this, seconds.
+    pub max_age_s: f64,
 }
 
 impl Default for RangeCfg {
     fn default() -> Self {
-        Self { assumed_m: 300.0, ce_m: 300.0 }
+        Self {
+            assumed_m: 300.0,
+            ce_m: 300.0,
+            use_estimate: true,
+            point_p: 0.5,
+            max_p: 0.0,
+            spread_p: [0.8, 0.2],
+            max_age_s: 120.0,
+        }
     }
 }
 
@@ -221,9 +273,6 @@ pub struct MedusaCfg {
     pub identity: i64,
 }
 
-fn default_nodes_file() -> PathBuf {
-    "nodes.json".into()
-}
 fn yes() -> bool {
     true
 }

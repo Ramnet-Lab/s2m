@@ -37,12 +37,14 @@ pub fn detector_subscriptions(detector: &str, filtered: bool, next_id: &mut impl
         init_stream(next_id(), "CandidateAdded", detector, f.clone()),
         init_stream(next_id(), "CandidateUpdated", detector, f.clone()),
         init_stream(next_id(), "CandidateRemoved", detector, f),
-        // Data format undocumented; subscribed so recordings capture it.
+        // The array's range model (src/range.rs). Relative directions: the
+        // arrays report pan 0, so "absolute" ones are not north-referenced,
+        // and candidates carry the same relative angles to look up.
         init_stream(
             next_id(),
             "DetectorRangeEstimate",
             detector,
-            json!({ "type": "ProbabilitiesToDistances", "directionOptions": "AbsoluteDirections" }),
+            json!({ "type": "ProbabilitiesToDistances", "directionOptions": "RelativeDirections" }),
         ),
     ]
 }
@@ -77,6 +79,7 @@ pub enum Inbound {
     DetectorList(Vec<String>),
     DetectorAdded(String),
     DetectorPosition { detector: String, pos: Position },
+    RangeEstimate { detector: String, model: crate::range::Model },
     Error { what: String, error: String },
     Other,
 }
@@ -111,6 +114,10 @@ pub fn parse(v: &Value) -> Inbound {
                 .unwrap_or_default(),
         ),
         "DetectorAdded" => s("detectorIdentifier").map(Inbound::DetectorAdded).unwrap_or(Inbound::Other),
+        "DetectorRangeEstimate" => match (s("detectorIdentifier"), crate::range::Model::parse(&data)) {
+            (Some(detector), Some(model)) => Inbound::RangeEstimate { detector, model },
+            _ => Inbound::Other,
+        },
         "OnDetectorPosition" | "GetDetectorPosition" => {
             let p = data.get("position");
             let f = |k: &str| p.and_then(|p| p.get(k)).and_then(Value::as_f64);

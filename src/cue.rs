@@ -69,12 +69,21 @@ pub struct Ray {
     pub el_sigma_deg: f64,
     /// The box spans +- this many sigma.
     pub sigma_multiplier: f64,
-    /// What ended the bearing: "max_range", "ceiling" or "ground".
+    /// What ended the bearing: "range_model" (the array's own range model),
+    /// "max_range", "ceiling" or "ground".
     pub limited_by: &'static str,
+    /// Where the aim point's range came from: "estimate" (the array's range
+    /// model), "assumed" (fixed `[range] assumed_m`) or "last_fix".
+    pub range_source: &'static str,
     pub start: Point,
     pub end: Point,
     /// Best single guess: the track's point, kept inside the box.
     pub aim: Point,
+    /// 1-sigma horizontal and vertical error of the aim point, metres (from
+    /// the range model's spread and the bearing errors when the range is an
+    /// estimate; the configured `[range] ce_m` when assumed).
+    pub aim_err_m: f64,
+    pub aim_vert_err_m: f64,
     /// Points from start to end, closer together near the sensor.
     pub points: Vec<Point>,
 }
@@ -100,7 +109,11 @@ const RAY_POINTS: usize = 16;
 pub fn cue(t: &Track, cfg: &CueCfg, noise: &BearingCfg, interval_s: f64) -> Cue {
     let base = t.uid.strip_prefix("s2m-").unwrap_or(&t.uid);
     let (kind, ray, fix) = match (t.kind, t.sources.first()) {
-        ("single", Some(s)) => ("bearing", Some(ray(s, cfg, noise)), None),
+        ("single", Some(s)) => {
+            let mut r = ray(s, cfg, noise, t.range_max_m, t.range_source);
+            (r.aim_err_m, r.aim_vert_err_m) = (t.ce_m, t.le_m);
+            ("bearing", Some(r), None)
+        }
         _ => {
             let fix = Fix {
                 lat: t.lat,
@@ -127,9 +140,14 @@ pub fn cue(t: &Track, cfg: &CueCfg, noise: &BearingCfg, interval_s: f64) -> Cue 
 }
 
 /// Slant range span of a bearing inside the search volume.
-fn span(cfg: &CueCfg, el_deg: f64) -> (f64, f64, &'static str) {
+/// `model_max` is where the array's range model says detection ends; the
+/// configured max range still caps it.
+fn span(cfg: &CueCfg, el_deg: f64, model_max: Option<f64>) -> (f64, f64, &'static str) {
     let s = el_deg.to_radians().sin();
     let (mut max, mut by) = (cfg.max_range_m, "max_range");
+    if let Some(m) = model_max.filter(|m| *m > 0.0 && *m < max) {
+        (max, by) = (m, "range_model");
+    }
     if s > 1e-6 && cfg.ceiling_m / s < max {
         (max, by) = (cfg.ceiling_m / s, "ceiling");
     }
@@ -139,7 +157,7 @@ fn span(cfg: &CueCfg, el_deg: f64) -> (f64, f64, &'static str) {
     (cfg.min_range_m.min(max * 0.5), max, by)
 }
 
-fn ray(s: &translate::Source, cfg: &CueCfg, noise: &BearingCfg) -> Ray {
+fn ray(s: &translate::Source, cfg: &CueCfg, noise: &BearingCfg, model_max: Option<f64>, range_source: &'static str) -> Ray {
     let (az, el) = (s.abs_azimuth_deg, s.abs_elevation_deg);
     let (sensor_lat, sensor_lon, sensor_hae) = (s.sensor.lat, s.sensor.lon, s.sensor.hae);
     let az_sigma = noise.azimuth_sigma.at(el);
@@ -149,7 +167,7 @@ fn ray(s: &translate::Source, cfg: &CueCfg, noise: &BearingCfg) -> Ray {
     let low = (el - k * el_sigma).clamp(-89.9, 89.9).to_radians();
     let high = (el + k * el_sigma).clamp(-89.9, 89.9).to_radians();
     let (ground, ceiling) = (sensor_hae - cfg.floor_m, sensor_hae + cfg.ceiling_m);
-    let (min, max, limited_by) = span(cfg, el);
+    let (min, max, limited_by) = span(cfg, el, model_max);
     let at = |r: f64| {
         let (lat, lon, hae) = geo::project(sensor_lat, sensor_lon, sensor_hae, az, el, r);
         let horiz = r * el.to_radians().cos();
@@ -173,6 +191,9 @@ fn ray(s: &translate::Source, cfg: &CueCfg, noise: &BearingCfg) -> Ray {
         el_sigma_deg: el_sigma,
         sigma_multiplier: k,
         limited_by,
+        range_source,
+        aim_err_m: 0.0,
+        aim_vert_err_m: 0.0,
         start: points[0],
         end: points[RAY_POINTS - 1],
         aim: at(s.range_m.clamp(min, max)),
@@ -213,6 +234,7 @@ mod tests {
             course_deg: None,
             speed_mps: None,
             range_source: "assumed",
+            range_max_m: None,
             confidence: 0.9,
             sources: vec![translate::Source {
                 node: "n".into(),

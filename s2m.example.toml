@@ -1,23 +1,41 @@
 # Copy to s2m.toml and edit.
 
-# Sensors to pull from live in this JSON file, managed from the dashboard's
-# S2M tab (or the API). Each entry:
-#   {"name": "north", "url": "ws://10.2.60.50:8888/api/v2", "filtered": true,
-#    "detectors": [], "position": {"lat": 0.0, "lon": 0.0, "hae": 0.0}}
-# detectors empty = all; filtered = only 'drone' labelled candidates;
-# position (optional, HAE metres) overrides what the node reports.
-nodes_file = "nodes.json"
+# Sensors: every device in the dashboard's device list whose group starts with
+# `group` (the Status tab's sensor group) is pulled from at
+# ws://{ip}:{port}{path}. Add, rename or remove sensors on the Status tab; s2m
+# checks the file every poll_s seconds and connects or disconnects to match.
+# The node name (used in track uids) is the device name with spaces as '-'.
+# devices_file is relative to this config file. filtered = only 'drone'
+# labelled candidates.
+[sensors]
+devices_file = "dashboard/devices.json"
+group = "sensor"
+port = 8888
+path = "/api/v2"
+filtered = true
+poll_s = 5.0
 
 # Local HTTP API used by the dashboard. Keep on loopback; the dashboard
-# proxies it. Endpoints: GET/POST /api/nodes, DELETE /api/nodes/{name},
+# proxies it. Endpoints: GET /api/nodes (sensor status),
 # GET /api/nodes/{name}/stream (Server-Sent Events of raw frames), GET /api/cues.
 [api]
 bind = "127.0.0.1:8767"
 
-# Single-node tracks: a bearing has no range, so the point is placed this far
-# along it (until DetectorRangeEstimate is decoded), with ce_m horizontal error.
-# A track that was fused and lost its second node uses its last fused range.
+# Single-node tracks: a bearing has no range. With use_estimate, the range
+# comes from the array's own range model (DetectorRangeEstimate: per direction,
+# how likely the array is to hear a drone at each distance; our reading of
+# undocumented data, see src/range.rs). The point goes where that probability
+# falls to point_p, the search box ends where it falls to max_p (capped by
+# [cue] max_range_m), and the error is half the distance between the two
+# spread_p probabilities plus the bearing errors. A node with no model newer
+# than max_age_s falls back to assumed_m with ce_m horizontal error. A track
+# that was fused and lost its second node uses its last fused range.
 [range]
+use_estimate = true
+point_p = 0.5
+max_p = 0.0
+spread_p = [0.8, 0.2]
+max_age_s = 120.0
 assumed_m = 300.0
 ce_m = 300.0
 

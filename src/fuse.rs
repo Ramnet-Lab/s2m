@@ -145,6 +145,9 @@ pub struct Fuser {
     vol: CueCfg,
     assumed_m: f64,
     ce_m: f64,
+    range: RangeCfg,
+    /// The arrays' range models, for single-array range.
+    models: crate::range::Models,
     origin: Option<Llh>,
     cands: BTreeMap<Key, Cand>,
     tracks: BTreeMap<u64, Trk>,
@@ -164,12 +167,19 @@ impl Fuser {
             vol,
             assumed_m: range.assumed_m,
             ce_m: range.ce_m,
+            range: range.clone(),
+            models: crate::range::Models::default(),
             origin: None,
             cands: BTreeMap::new(),
             tracks: BTreeMap::new(),
             next_id: 0,
             pairs: BTreeMap::new(),
         }
+    }
+
+    /// The latest range model from one node's detector.
+    pub fn set_range_model(&mut self, node: &str, detector: &str, recv: DateTime<Utc>, m: crate::range::Model) {
+        self.models.set(node, detector, recv, m);
     }
 
     /// Take one candidate update. Returns track output (throttled per track)
@@ -625,13 +635,39 @@ impl Fuser {
                     course_deg: Some(ve.atan2(vn).to_degrees().rem_euclid(360.0)),
                     speed_mps: Some(ve.hypot(vn)),
                     range_source: "triangulated",
+                    range_max_m: None,
                     confidence: members.iter().map(|c| c.b.confidence).fold(0.0, f64::max),
                     sources: members.iter().map(|c| self.source(c, norm(sub(p, c.s)))).collect(),
                 }
             }
             None => {
                 let b = &first.b;
-                let range = trk.range_hint.unwrap_or(self.assumed_m);
+                let el = b.el_deg.to_radians();
+                // Range error is along the ray; its vertical share scales with sin(el).
+                let assumed_le = |ce: f64| (ce * el.sin().abs()).max(10.0);
+                let est = match trk.range_hint {
+                    None if self.range.use_estimate => {
+                        self.models.lookup(&b.node, &b.detector, b.rel_az_deg, b.rel_el_deg, b.recv, self.range.max_age_s)
+                    }
+                    _ => None,
+                };
+                let (range, range_source, ce_m, le_m, range_max_m) = match (trk.range_hint, est) {
+                    (Some(r), _) => (r, "last_fix", self.ce_m, assumed_le(self.ce_m), None),
+                    (None, Some(c)) => {
+                        let r = c.distance_at(self.range.point_p);
+                        let [hi, lo] = self.range.spread_p;
+                        let sr = ((c.distance_at(lo) - c.distance_at(hi)).abs() / 2.0).max(1.0);
+                        let az_s = self.noise.azimuth_sigma.at(b.el_deg).to_radians();
+                        let el_s = self.noise.elevation_sigma.at(b.el_deg).to_radians();
+                        // Range spread along the ray, azimuth error across it, and
+                        // elevation error, split into horizontal and vertical. Near
+                        // the horizon the elevation error dominates the altitude.
+                        let ce = (sr * el.cos()).hypot(r * az_s).hypot(r * el.sin().abs() * el_s);
+                        let le = (sr * el.sin()).hypot(r * el.cos() * el_s);
+                        (r, "estimate", ce, le, Some(c.distance_at(self.range.max_p)))
+                    }
+                    (None, None) => (self.assumed_m, "assumed", self.ce_m, assumed_le(self.ce_m), None),
+                };
                 let (lat, lon, hae) = geo::project(b.sensor.0, b.sensor.1, b.sensor.2, b.az_deg, b.el_deg, range);
                 Track {
                     uid: trk.uid.clone(),
@@ -640,12 +676,12 @@ impl Fuser {
                     lat,
                     lon,
                     hae,
-                    ce_m: self.ce_m,
-                    // Range error is along the ray; its vertical share scales with sin(el).
-                    le_m: (self.ce_m * b.el_deg.to_radians().sin().abs()).max(10.0),
+                    ce_m,
+                    le_m,
                     course_deg: None,
                     speed_mps: None,
-                    range_source: if trk.range_hint.is_some() { "last_fix" } else { "assumed" },
+                    range_source,
+                    range_max_m,
                     confidence: b.confidence,
                     sources: vec![self.source(first, range)],
                 }
@@ -1152,6 +1188,43 @@ mod tests {
             confidence: 0.9,
             threshold: None,
         }
+    }
+
+    #[test]
+    fn single_node_range_from_the_arrays_model() {
+        let drone = |_t: f64| [100.0, 200.0, 120.0];
+        let b0 = heard_at("north", "c1", [0.0, 0.0, 0.0], &drone, 0.0);
+        let model = serde_json::json!({"entries":[{"direction":{"azimuthInDeg":b0.rel_az_deg,"elevationInDeg":b0.rel_el_deg},
+            "probabilityToDistanceInMeters":[[1,90],[0.8,120],[0.5,180],[0.2,260],[0,600]]}]});
+        let mut f = fuser();
+        f.set_range_model("north", "d-north", at(0.0), crate::range::Model::parse(&model).unwrap());
+        let mut tracks = Vec::new();
+        for i in 0..8 {
+            let t = i as f64 * 0.5;
+            let mut ev = f.bearing(heard_at("north", "c1", [0.0, 0.0, 0.0], &drone, t));
+            ev.extend(f.tick(at(t + 0.02)));
+            tracks.extend(ev.into_iter().filter_map(|e| if let Event::Track(t) = e { Some(t) } else { None }));
+        }
+        let t = tracks.last().expect("a single-node track");
+        assert_eq!((t.kind, t.range_source), ("single", "estimate"));
+        assert!((t.sources[0].range_m - 180.0).abs() < 1e-6, "point at the 50% distance");
+        assert_eq!(t.range_max_m, Some(600.0));
+        // Altitude follows the elevation at that range; errors are from the model, not the fixed 300 m.
+        let el = b0.el_deg.to_radians();
+        assert!((t.hae - (O.2 + 180.0 * el.sin())).abs() < 1.0, "hae {}", t.hae);
+        assert!(t.ce_m > 40.0 && t.ce_m < 150.0, "ce {}", t.ce_m);
+        assert!(t.le_m > 10.0 && t.le_m < 150.0, "le {}", t.le_m);
+
+        // No model for the node: back to the fixed assumed range.
+        let mut f = fuser();
+        let mut last = None;
+        for i in 0..8 {
+            let t = i as f64 * 0.5;
+            let mut ev = f.bearing(heard_at("north", "c1", [0.0, 0.0, 0.0], &drone, t));
+            ev.extend(f.tick(at(t + 0.02)));
+            for e in ev { if let Event::Track(t) = e { last = Some(t) } }
+        }
+        assert_eq!(last.unwrap().range_source, "assumed");
     }
 
     struct Run {

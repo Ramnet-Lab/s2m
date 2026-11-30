@@ -8,3 +8,4 @@ nodes.json.tmp
 .DS_Store
 dashboard/overlays.json
 /captures
+dashboard/events/

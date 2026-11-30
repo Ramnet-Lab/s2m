@@ -164,3 +164,11 @@ docker compose -f docker-compose.windows.yml up -d --build
 ## S2M tab (translator)
 
 This copy of the dashboard lives inside the S2M project. The **S2M** tab manages which sensors the s2m translator pulls from and shows a live view of each sensor's raw WebSocket frames. `monitor.py` proxies `/api/s2m/*` to the s2m API at `S2M_API` (default `http://127.0.0.1:8767`), so start `s2m` on the same host. See the S2M project README.
+
+## Detection event replay (Map tab)
+
+`recorder.py`, run by `monitor.py`, snapshots what the map shows twice a second: s2m's processed detections (its cues) and the friendly CoT units. It keeps a rolling 15 s buffer. When a detection appears, an event starts with that buffer as its pre-roll, records while any detection is active, and ends 15 s after the last one. Events are saved in `events/` (gzipped JSON, gitignored); the newest 500 are kept.
+
+On the Map tab, **◷ Events** opens the list (an event still recording shows REC). Click one to replay it: play/pause, a time scrubber that shows time before, during or after the detection, speed ½× to 4×, and **■ Live** to go back to the live feed. While replaying, the map's detections and CoT units come from the recording; device status stays live.
+
+Settings (environment): `EVENTS_DIR`, `EVENTS_KEEP` (500), `EVENT_PRE_S` (15), `EVENT_POST_S` (15). API: `GET /api/events` (list), `GET /api/events/{id}` (frames).

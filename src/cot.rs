@@ -132,6 +132,7 @@ mod tests {
             course_deg: None,
             speed_mps: None,
             range_source: "assumed",
+            range_max_m: None,
             confidence: 0.8,
             sources: vec![src.clone()],
         };

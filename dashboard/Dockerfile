@@ -13,7 +13,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY monitor.py index.html ./
+COPY monitor.py recorder.py index.html ./
 COPY vendor ./vendor
 
 # Device list lives on a mounted volume so it survives container rebuilds.

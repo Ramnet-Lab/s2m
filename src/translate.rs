@@ -40,9 +40,13 @@ pub struct Track {
     pub course_deg: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub speed_mps: Option<f64>,
-    /// "assumed" (configured range), "last_fix" (range from the last fused
-    /// estimate) or "triangulated".
+    /// "estimate" (the array's range model), "assumed" (configured range),
+    /// "last_fix" (range from the last fused estimate) or "triangulated".
     pub range_source: &'static str,
+    /// Single tracks with a range estimate: where the array's detection
+    /// probability reaches `[range] max_p`; the search box ends here.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub range_max_m: Option<f64>,
     pub confidence: f64,
     /// The bearings behind this track, one per node.
     pub sources: Vec<Source>,
@@ -114,6 +118,10 @@ impl Translator {
                 None => vec![],
             },
             Inbound::CandidateRemoved { candidate } => self.fuser.remove(&f.node, &candidate),
+            Inbound::RangeEstimate { detector, model } => {
+                self.fuser.set_range_model(&f.node, &detector, f.recv, model);
+                vec![]
+            }
             _ => vec![],
         };
         out.extend(self.fuser.tick(f.recv));

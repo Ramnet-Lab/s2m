@@ -107,6 +107,37 @@
   .leaflet-tooltip.mklabel::before { display:none; }  /* hide the little arrow */
   #map { height:calc(100vh - 150px); min-height:480px; border-radius:10px; border:1px solid var(--line); }
   .mapnote { color:var(--muted); font-size:13px; margin:10px 2px 0; }
+  /* detection events panel + replay bar, over the map */
+  #mapWrap { position:relative; }
+  #evPanel { display:none; position:absolute; z-index:1000; top:10px; right:10px; bottom:74px;
+    width:320px; max-width:calc(100% - 20px); background:rgba(26,33,41,.96); border:1px solid var(--line);
+    border-radius:10px; flex-direction:column; overflow:hidden; }
+  #evPanel.open { display:flex; }
+  .evhead { display:flex; align-items:center; justify-content:space-between; padding:10px 12px;
+    border-bottom:1px solid var(--line); font-weight:600; }
+  .evhead button { background:none; color:var(--muted); padding:2px 6px; }
+  #evList { overflow-y:auto; flex:1; }
+  .ev { padding:9px 12px; border-bottom:1px solid var(--line); cursor:pointer; font-size:13px; }
+  .ev:hover { background:rgba(59,130,246,.12); }
+  .ev.sel { background:rgba(59,130,246,.22); }
+  .ev .t { font-weight:600; font-size:14px; }
+  .ev .m { color:var(--muted); margin-top:2px; }
+  .badge { display:inline-block; font-size:11px; font-weight:600; padding:1px 6px; border-radius:4px; margin-left:6px; }
+  .badge.fix { background:#dc2626; color:#fff; } .badge.bearing { background:#f97316; color:#111; }
+  .badge.rec { background:var(--red); color:#fff; animation:blink 1.2s infinite; }
+  @keyframes blink { 50% { opacity:.4; } }
+  .evempty { color:var(--muted); padding:14px 12px; font-size:13px; }
+  #replayBar { display:none; position:absolute; z-index:1000; left:10px; right:10px; bottom:10px;
+    background:rgba(26,33,41,.96); border:1px solid var(--line); border-radius:10px; padding:8px 12px;
+    align-items:center; gap:10px; flex-wrap:wrap; }
+  #replayBar.open { display:flex; }
+  #replayBar button { background:var(--card); color:var(--text); border:1px solid var(--line); padding:6px 12px; min-width:44px; }
+  #replayBar button.primary { background:var(--accent); border-color:var(--accent); }
+  #rpSlider { flex:1; min-width:140px; accent-color:var(--accent); }
+  #rpTime { font:600 13px/1.2 ui-monospace, monospace; white-space:nowrap; }
+  #rpTitle { color:var(--muted); font-size:12px; width:100%; }
+  .rpbadge { background:var(--red); color:#fff; font-weight:700; font-size:11px; padding:2px 7px; border-radius:4px; letter-spacing:.05em; }
+  #rpSpeed { padding:5px 6px; }
   .leaflet-popup-content { font:14px/1.4 -apple-system, system-ui, sans-serif; }
   .leaflet-popup-content b { font-size:15px; }
   a.portal { display:inline-block; margin-top:8px; padding:5px 10px; background:var(--accent);
@@ -175,14 +206,7 @@
   <!-- S2M VIEW: sensors the translator pulls from, plus a live raw-stream inspector -->
   <div id="s2mView">
     <div class="s2mbar"><span id="s2mState">Connecting to s2m…</span></div>
-    <form id="s2mForm" autocomplete="off">
-      <select id="s2m-pick" title="Fill from a sensor on the Status tab"><option value="">Pick a sensor from Status…</option></select>
-      <input id="s2m-name" placeholder="Name (letters, digits, - _)" required>
-      <input id="s2m-url" placeholder="ws://10.2.60.x:8888/api/v2" required>
-      <label class="chk"><input type="checkbox" id="s2m-filtered" checked> Drones only</label>
-      <button class="primary">Add sensor</button>
-      <div class="formmsg" id="s2m-msg"></div>
-    </form>
+    <p class="muted" style="margin:0 0 10px">s2m pulls from every device in the Status tab's <b>sensor</b> group. Add or remove sensors there; s2m follows within a few seconds.</p>
     <h2>Translator sensors</h2>
     <div class="list" id="s2mList"></div>
     <div id="inspect">
@@ -202,10 +226,26 @@
     <div class="maptools">
       <button class="ghost" id="refreshGps" title="Re-sample each sensor's GPS (10 readings averaged) and lock it">↻ Refresh sensor GPS</button>
       <span class="legend"><span class="lg circle"></span> Radio <span class="lg square"></span> Sensor ▲ CoT track</span>
+      <button class="ghost" id="evToggle" title="Recorded detection events: replay them on the map">◷ Events</button>
       <span id="trackcount" class="mapmsg"></span>
       <span id="gpsmsg" class="mapmsg"></span>
     </div>
-    <div id="map"></div>
+    <div id="mapWrap">
+      <div id="map"></div>
+      <div id="evPanel">
+        <div class="evhead"><span>Detection events</span><button id="evClose" title="Close">✕</button></div>
+        <div id="evList"><div class="evempty">Loading…</div></div>
+      </div>
+      <div id="replayBar">
+        <span class="rpbadge">REPLAY</span>
+        <button class="primary" id="rpPlay" title="Play / pause">▶</button>
+        <button id="rpStop" title="Stop and go back to the live feed">■ Live</button>
+        <input type="range" id="rpSlider" min="0" max="1" step="0.1" value="0">
+        <span id="rpTime"></span>
+        <select id="rpSpeed" title="Playback speed"><option value="1">1×</option><option value="2">2×</option><option value="4">4×</option><option value="0.5">½×</option></select>
+        <div id="rpTitle"></div>
+      </div>
+    </div>
     <p class="mapnote" id="mapnote"></p>
   </div>
 </div>
@@ -357,10 +397,11 @@ async function tick(force) {
     const data = await (await fetch("/api/status")).json();
     let tr = [];
     try { tr = await (await fetch("/api/tracks")).json(); } catch (e) {}
-    computeMatches(data, tr);         // must run before render so the map hides covered devices
+    computeMatches(data, rp ? rpFrame().tracks : tr);  // before render, so the map hides covered devices
     render(data, force);
-    if (mapReady) updateTracks(tr);
+    if (mapReady && !rp) updateTracks(tr);  // during a replay the recording drives tracks and cues
     if (mapReady) { try { updateOverlays(await (await fetch("/api/overlays")).json()); } catch (e) {} }
+    if (mapReady && !rp) { try { const r = await fetch("/api/s2m/cues"); if (r.ok) updateCues(await r.json()); } catch (e) {} }
     $("err").style.display = "none";
   } catch (e) { $("err").style.display = "block"; }
 }
@@ -435,10 +476,38 @@ function initMap() {
   mapReady = true;
   updateMarkers(last);
 }
+// Node labels: shown on hover and kept for LABEL_HOLD_MS after the pointer
+// leaves (a tap on touch screens counts as a hover).
+const LABEL_HOLD_MS = 30000;
+function hoverLabel(m, opts) {
+  m.bindTooltip("", { ...opts, permanent:true });
+  m.closeTooltip();
+  const show = () => { clearTimeout(m._lblTimer); m.openTooltip(); };
+  m.on("mouseover", show);
+  m.on("click", show);
+  m.on("mouseout", () => {
+    clearTimeout(m._lblTimer);
+    m._lblTimer = setTimeout(() => m.closeTooltip(), LABEL_HOLD_MS);
+  });
+}
 function located(data) { return data.filter(d => d.location); }
 function shapeOf(d) { return d.group.toLowerCase().startsWith("sensor") ? "square" : "circle"; }
+// SquareHead mark (hand-traced from the sqhead.com tab icon), filled with the
+// node's status colour and haloed in white so it reads on any base map.
+const SQH_MARK = "M15 0L27 7.2L27 11.3L23.7 10.65L15 6.3Z"
+  + "M15 0L15 1.8L3.6 8.8L3 8.8L3 7.1Z"
+  + "M4.8 22.8L15 28.2L15 30L4.6 23.9Z"
+  + "M6 11.5L14.5 7.7L23.7 10.65L27 11.3L27 23L15 30L15 23L13 22.5L9 20.5L6 18.5Z"
+  + "M13 11.8L15 11.8L15 20.8L14 20.8L11 18L12 15Z";
+function sqhIcon(color, size = 24) {
+  return L.divIcon({ className:"", iconSize:[size, size], iconAnchor:[size/2, size/2],
+    html:`<svg width="${size}" height="${size}" viewBox="-2 -2 34 34"><path d="${SQH_MARK}" fill-rule="evenodd"`
+      + ` fill="${color}" stroke="#fff" stroke-width="2.2" stroke-linejoin="round" paint-order="stroke"/></svg>` });
+}
+function isSensor(d) { return !!d && shapeOf(d) === "square"; }
 function markerIcon(d) {
   const color = COLOR[d.status] || COLOR.pending;
+  if (isSensor(d)) return sqhIcon(color);
   return L.divIcon({ className:"", iconSize:[18,18], iconAnchor:[9,9],
     html:`<span class="mk ${shapeOf(d)}" style="background:${color}"></span>` });
 }
@@ -461,7 +530,7 @@ function updateMarkers(data) {
     let m = markers[d.ip];
     if (!m) {
       m = markers[d.ip] = L.marker([lat, lon], { icon:markerIcon(d) }).addTo(map);
-      m.bindTooltip("", { permanent:true, direction:"top", offset:[0,-8], className:"mklabel" });
+      hoverLabel(m, { direction:"top", offset:[0,-8], className:"mklabel" });
     }
     m.setLatLng([lat, lon]);
     if (m._sig !== sig) { m.setIcon(markerIcon(d)); m._sig = sig; }
@@ -510,6 +579,165 @@ function updateOverlays(list) {
   }
 }
 
+// ---- s2m search cues: a wedge along a single-array bearing, a circle round a fix ----
+let cueLayers = {};
+function destPoint(lat, lon, brgDeg, m) {
+  const R = 6371008.8, d = m / R, b = brgDeg * Math.PI / 180;
+  const p1 = lat * Math.PI / 180, l1 = lon * Math.PI / 180;
+  const p2 = Math.asin(Math.sin(p1) * Math.cos(d) + Math.cos(p1) * Math.sin(d) * Math.cos(b));
+  const l2 = l1 + Math.atan2(Math.sin(b) * Math.sin(d) * Math.cos(p1), Math.cos(d) - Math.sin(p1) * Math.sin(p2));
+  return [p2 * 180 / Math.PI, l2 * 180 / Math.PI];
+}
+function updateCues(list) {
+  const sig = JSON.stringify(list.map(c => [c.uid, c.time]));
+  if (updateCues._sig === sig) return;
+  updateCues._sig = sig;
+  for (const g of Object.values(cueLayers)) map.removeLayer(g);
+  cueLayers = {};
+  for (const c of list) {
+    const g = L.layerGroup(), name = c.track.replace(/^s2m-/, "SQH ");
+    const nodes = c.sources.map(s => s.node).join(", ");
+    if (c.kind === "bearing" && c.ray && c.sources.length) {
+      const s = c.sources[0], r = c.ray, col = "#f97316";
+      const left = r.points.map(p => destPoint(p.lat, p.lon, s.az_deg - 90, p.half_width_m));
+      const right = r.points.map(p => destPoint(p.lat, p.lon, s.az_deg + 90, p.half_width_m)).reverse();
+      const est = r.range_source === "estimate";
+      const tip = `${esc(name)} · ${esc(s.node)} az ${s.az_deg.toFixed(1)}° el ${s.el_deg.toFixed(1)}°`
+        + ` ±${(r.az_sigma_deg * r.sigma_multiplier).toFixed(1)}° · ${Math.round(r.start.range_m)}–${Math.round(r.end.range_m)} m`
+        + ` (ends at ${esc(r.limited_by === "range_model" ? "array's range model" : r.limited_by.replace("_", " "))})`
+        + ` · alt ${Math.round(r.aim.bottom_hae)}–${Math.round(r.aim.top_hae)} m at aim`;
+      L.polygon([...left, ...right], { color:col, weight:1.5, fillColor:col, fillOpacity:0.15 })
+        .bindTooltip(tip, { sticky:true }).addTo(g);
+      L.polyline([[s.sensor_lat, s.sensor_lon], [r.end.lat, r.end.lon]], { color:col, weight:2, dashArray:"6 5" }).addTo(g);
+      // Error circle round the point: 1 sigma horizontal, from the range model's
+      // spread and the bearing errors (dashed when the range is only assumed).
+      if (r.aim_err_m > 0)
+        L.circle([r.aim.lat, r.aim.lon], { radius:r.aim_err_m, color:col, weight:1.5, dashArray: est ? null : "5 5",
+          fillColor:col, fillOpacity: est ? 0.12 : 0.04 })
+          .bindTooltip(`${esc(name)} · ${est ? "range from array's model" : "range assumed"} ${Math.round(r.aim.range_m)} m`
+            + ` · ±${Math.round(r.aim_err_m)} m horizontal · ${Math.round(r.aim.hae)} ±${Math.round(r.aim_vert_err_m)} m HAE`, { sticky:true }).addTo(g);
+    } else if (c.kind === "fix" && c.fix) {
+      const f = c.fix, col = "#dc2626";
+      for (const s of c.sources) {
+        L.polyline([[s.sensor_lat, s.sensor_lon], [f.lat, f.lon]], { color:col, weight:1.5, dashArray:"4 5", opacity:0.7 }).addTo(g);
+      }
+      L.circle([f.lat, f.lon], { radius:Math.max(f.err_m, 5), color:col, weight:2, fillColor:col, fillOpacity:0.15 })
+        .bindTooltip(`${esc(name)} fix from ${esc(nodes)} · ±${Math.round(f.err_m)} m · ${Math.round(f.hae)} m HAE ±${Math.round(f.vert_err_m)}`
+          + (f.speed_mps != null ? ` · ${Math.round(f.course_deg)}° ${(f.speed_mps * 1.94384).toFixed(0)} kn` : ""), { sticky:true }).addTo(g);
+    } else continue;
+    // The s2m track itself: our processed position, labelled like other tracks.
+    const at = c.kind === "fix" ? c.fix : c.ray.aim, mc = c.kind === "fix" ? "#dc2626" : "#f97316";
+    const vErr = c.kind === "fix" ? c.fix.vert_err_m : c.ray.aim_vert_err_m;
+    const icon = L.divIcon({ className:"", iconSize:[16,16], iconAnchor:[8,8],
+      html:`<svg width="16" height="16"><path d="M8 1 L15 8 L8 15 L1 8 Z" fill="${mc}" stroke="#fff" stroke-width="1.5"/></svg>` });
+    L.marker([at.lat, at.lon], { icon, zIndexOffset:1100 })
+      .bindTooltip(`${esc(name)} · ${Math.round(at.hae)}${vErr ? ` ±${Math.round(vErr)}` : ""} m`
+        + (c.kind === "bearing" && c.ray.range_source !== "estimate" ? " (range?)" : ""), { permanent:true, direction:"right", offset:[9,0], className:"mklabel trklabel" })
+      .bindPopup(`<b>${esc(name)}</b><br><span style="color:#888">s2m ${c.kind === "fix" ? "fix" : "single-array bearing"} · ${esc(nodes)}</span>`
+        + `<br>${at.lat.toFixed(6)}, ${at.lon.toFixed(6)} · ${Math.round(at.hae)} m HAE`
+        + (c.kind === "bearing" ? (c.ray.range_source === "estimate"
+            ? `<br>range ${Math.round(c.ray.aim.range_m)} m from the array's range model (50% detection distance), ±${Math.round(c.ray.aim_err_m)} m`
+            : `<br>range assumed (${Math.round(c.ray.aim.range_m)} m): position is a guess along the bearing`) : ""))
+      .addTo(g);
+    g.addTo(map); cueLayers[c.uid] = g;
+  }
+}
+
+// ---- detection events: list, and replay on the map ----
+// rp = { meta, frames, t (playback time, epoch s), playing, speed } while replaying, else null.
+let rp = null, rpTimer = null, evList = [];
+const hhmmss = t => new Date(t * 1000).toLocaleTimeString([], { hour12:false });
+function rpFrame() {
+  // Latest frame at or before the playback time.
+  const f = rp.frames;
+  let lo = 0, hi = f.length - 1;
+  while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (f[mid].t <= rp.t) lo = mid; else hi = mid - 1; }
+  return f[lo];
+}
+function rpShow() {
+  const f = rpFrame(), m = rp.meta;
+  computeMatches(last, f.tracks);
+  updateTracks(f.tracks);
+  updateCues(f.cues);
+  $("rpSlider").value = rp.t - m.start;
+  const rel = rp.t - m.detect_start;
+  const phase = rel < 0 ? `${(-rel).toFixed(1)} s before detection`
+    : rp.t <= m.detect_end ? `detection +${rel.toFixed(1)} s` : `${(rp.t - m.detect_end).toFixed(1)} s after detection`;
+  $("rpTime").textContent = `${hhmmss(rp.t)} · ${phase}`;
+  $("rpPlay").textContent = rp.playing ? "❚❚" : "▶";
+}
+function rpPlay(on) {
+  if (!rp) return;
+  if (on && rp.t >= rp.meta.end) rp.t = rp.meta.start;  // replay from the top when at the end
+  rp.playing = on;
+  clearInterval(rpTimer);
+  if (on) rpTimer = setInterval(() => {
+    rp.t = Math.min(rp.meta.end, rp.t + 0.1 * rp.speed);
+    if (rp.t >= rp.meta.end) rpPlay(false);
+    rpShow();
+  }, 100);
+  rpShow();
+}
+async function rpStart(id) {
+  let ev;
+  try {
+    const r = await fetch("/api/events/" + encodeURIComponent(id));
+    if (!r.ok) throw new Error((await r.json()).error || r.status);
+    ev = await r.json();
+  } catch (e) { alert("Could not load event: " + e.message); return; }
+  if (!ev.frames.length) return;
+  clearInterval(rpTimer);
+  rp = { meta: ev.meta, frames: ev.frames, t: ev.meta.start, playing:false, speed:+$("rpSpeed").value };
+  $("rpSlider").max = ev.meta.end - ev.meta.start;
+  const m = ev.meta, names = m.tracks.map(t => t.replace(/^s2m-/, "SQH ")).join(", ");
+  $("rpTitle").textContent = `Event ${hhmmss(m.start)}–${hhmmss(m.end)} · ${m.nodes.join(", ") || "no arrays"} · ${names}`
+    + (m.recording ? " · still recording (snapshot so far)" : "");
+  $("replayBar").classList.add("open");
+  evRender();
+  // Fit the map to the event's detections and the arrays that heard them.
+  const pts = [];
+  for (const f of ev.frames) for (const c of f.cues) {
+    for (const s of c.sources) pts.push([s.sensor_lat, s.sensor_lon]);
+    if (c.fix) pts.push([c.fix.lat, c.fix.lon]);
+    if (c.ray) pts.push([c.ray.end.lat, c.ray.end.lon]);
+  }
+  if (pts.length) map.fitBounds(L.latLngBounds(pts).pad(0.2), { maxZoom:17 });
+  rpPlay(true);
+}
+function rpStop() {
+  clearInterval(rpTimer);
+  rp = null;
+  $("replayBar").classList.remove("open");
+  updateCues._sig = null;
+  evRender();
+  tick(true);  // straight back to the live feed
+}
+function evRender() {
+  const sel = rp && rp.meta.id;
+  $("evList").innerHTML = evList.length ? evList.map(m => {
+    const kinds = m.kinds.map(k => `<span class="badge ${esc(k)}">${k === "fix" ? "fix" : "bearing"}</span>`).join("");
+    const dur = Math.round(m.detect_end - m.detect_start);
+    const day = new Date(m.start * 1000).toLocaleDateString([], { month:"short", day:"numeric" });
+    return `<div class="ev${m.id === sel ? " sel" : ""}" data-ev="${esc(m.id)}">
+      <div class="t">${day} ${hhmmss(m.detect_start)}${kinds}${m.recording ? '<span class="badge rec">REC</span>' : ""}</div>
+      <div class="m">${dur} s detected · ${m.tracks.length} track${m.tracks.length === 1 ? "" : "s"} · ${esc(m.nodes.join(", ") || "?")}</div>
+    </div>`;
+  }).join("") : `<div class="evempty">No detection events yet. Each one is recorded from 15 s before a detection to 15 s after it ends.</div>`;
+}
+async function evRefresh() {
+  if (!$("evPanel").classList.contains("open")) return;
+  try { evList = await (await fetch("/api/events")).json(); } catch (e) { return; }
+  evRender();
+}
+$("evToggle").addEventListener("click", () => { $("evPanel").classList.toggle("open"); evRefresh(); });
+$("evClose").addEventListener("click", () => $("evPanel").classList.remove("open"));
+$("evList").addEventListener("click", e => { const el = e.target.closest("[data-ev]"); if (el) rpStart(el.dataset.ev); });
+$("rpPlay").addEventListener("click", () => rpPlay(!rp.playing));
+$("rpStop").addEventListener("click", rpStop);
+$("rpSlider").addEventListener("input", e => { if (!rp) return; rp.t = rp.meta.start + +e.target.value; rpShow(); });
+$("rpSpeed").addEventListener("change", e => { if (rp) rp.speed = +e.target.value; });
+setInterval(evRefresh, 5000);
+
 // ---- live CoT tracks (from the mesh) ----
 const AFFIL_COLOR = { friendly:"#3b82f6", hostile:"#ef4444", neutral:"#22c55e",
   unknown:"#eab308", suspect:"#f59e0b", pending:"#9ca3af",
@@ -523,24 +751,33 @@ function distM(la1, lo1, la2, lo2) {
   const a = Math.sin(dla/2)**2 + Math.cos(la1*r)*Math.cos(la2*r)*Math.sin(dlo/2)**2;
   return 2 * R * Math.asin(Math.sqrt(a));
 }
-// Match each CoT track to the nearest located device (<=50 m). A match means
-// they are the same node: hide our device marker, relabel the track with our
-// custom name, and give the track the device's portal link.
+// Match CoT tracks to located devices (<=50 m), one to one, closest pairs
+// first. A match means they are the same node: hide our device marker, relabel
+// the track with our custom name, and give the track the device's portal link.
+// One to one, so a radio parked next to a sensor array is not also called the
+// array.
 function computeMatches(devices, tracks) {
   coveredIps = new Set();
   const located = devices.filter(d => d.location);
+  const pairs = [];
   for (const t of tracks) {
-    let best = null, bestM = 50;
+    t._dev = null; t._devName = null; t._portal = null;
     for (const d of located) {
       const m = distM(t.lat, t.lon, d.location.lat, d.location.lon);
-      if (m < bestM) { bestM = m; best = d; }
+      if (m <= 50) pairs.push([m, t, d]);
     }
-    if (best) { t._devName = best.name; t._portal = ipLink(best); coveredIps.add(best.ip); }
-    else { t._devName = null; t._portal = null; }
+  }
+  pairs.sort((a, b) => a[0] - b[0]);
+  const usedTracks = new Set();
+  for (const [, t, d] of pairs) {
+    if (usedTracks.has(t) || coveredIps.has(d.ip)) continue;
+    usedTracks.add(t); coveredIps.add(d.ip);
+    t._dev = d; t._devName = d.name; t._portal = ipLink(d);
   }
 }
 
 function trackIcon(t) {
+  if (isSensor(t._dev)) return sqhIcon(COLOR[t._dev.status] || COLOR.pending);  // a SquareHead array's own CoT
   const c = AFFIL_COLOR[t.affil] || "#eab308";
   if (t.dim === "air") {
     const rot = t.course != null ? `transform:rotate(${t.course}deg)` : "";
@@ -561,11 +798,11 @@ function updateTracks(data) {
   const present = new Set();
   for (const t of data) {
     present.add(t.uid);
-    const sig = `${t.affil}|${t.dim}|${Math.round(t.course ?? -1)}`;
+    const sig = `${t.affil}|${t.dim}|${Math.round(t.course ?? -1)}|${isSensor(t._dev) ? t._dev.status : ""}`;
     let m = trackMarkers[t.uid];
     if (!m) {
       m = trackMarkers[t.uid] = L.marker([t.lat, t.lon], { icon:trackIcon(t), zIndexOffset:1000 }).addTo(map);
-      m.bindTooltip("", { permanent:true, direction:"right", offset:[9,0], className:"mklabel trklabel" });
+      hoverLabel(m, { direction:"right", offset:[9,0], className:"mklabel trklabel" });
     }
     m.setLatLng([t.lat, t.lon]);
     if (m._sig !== sig) { m.setIcon(trackIcon(t)); m._sig = sig; }
@@ -657,25 +894,16 @@ function s2mRender() {
       <span class="num s2m-frames">${st.frames} frames</span>
       <span class="muted s2m-age">${ago(st.last_frame)}</span>
       <span class="muted s2m-det">${st.detectors.length ? esc(st.detectors.join(", ")) : "no detectors"}</span>
-      <span class="actions"><button data-insp="${esc(n.name)}">Inspect</button><button data-rm="${esc(n.name)}">Remove</button></span>
+      <span class="actions"><button data-insp="${esc(n.name)}">Inspect</button></span>
     </div>`;
   }).join("");
   $("s2mList").innerHTML = s2mNodes.length
     ? `<div class="s2mrow head"><span></span><span>Name</span><span>WebSocket</span><span>Frames</span><span>Last frame</span><span>Detectors</span><span></span></div>` + rows
-    : `<div class="s2mrow"><span></span><span class="muted">No sensors registered. Add one above.</span></div>`;
-}
-
-function s2mFillPicker() {
-  const sel = $("s2m-pick"), cur = sel.value;
-  const sensors = last.filter(d => d.group.toLowerCase().startsWith("sensor"));
-  sel.innerHTML = '<option value="">Pick a sensor from Status…</option>' +
-    sensors.map(d => `<option value="${esc(d.ip)}">${esc(d.name)} (${esc(d.ip)})</option>`).join("");
-  sel.value = cur;
+    : `<div class="s2mrow"><span></span><span class="muted">No sensors. Add devices to the sensor group on the Status tab.</span></div>`;
 }
 
 async function s2mTick() {
   if ($("s2mView").style.display !== "block") return;
-  s2mFillPicker();
   try {
     const r = await fetch("/api/s2m/nodes");
     const j = await r.json();
@@ -689,35 +917,8 @@ async function s2mTick() {
   s2mRender();
 }
 
-$("s2m-pick").addEventListener("change", e => {
-  const d = last.find(x => x.ip === e.target.value);
-  if (!d) return;
-  $("s2m-name").value = d.name.replace(/[^A-Za-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40);
-  $("s2m-url").value = `ws://${d.ip}:8888/api/v2`;
-});
-
-$("s2mForm").addEventListener("submit", async e => {
-  e.preventDefault();
-  $("s2m-msg").textContent = "";
-  const body = { name: $("s2m-name").value.trim(), url: $("s2m-url").value.trim(), filtered: $("s2m-filtered").checked };
-  try {
-    const r = await fetch("/api/s2m/nodes", { method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body) });
-    const j = await r.json();
-    if (!r.ok) throw new Error(j.error || r.status);
-    $("s2mForm").reset();
-    await s2mTick();
-  } catch (err) {
-    $("s2m-msg").textContent = err.message;
-  }
-});
-
-$("s2mList").addEventListener("click", async e => {
-  const rm = e.target.dataset.rm, ins = e.target.dataset.insp;
-  if (rm && confirm(`Stop pulling from ${rm} and remove it from the translator?`)) {
-    if (insp && insp.name === rm) inspStop();
-    await fetch("/api/s2m/nodes/" + encodeURIComponent(rm), { method:"DELETE" });
-    await s2mTick();
-  }
+$("s2mList").addEventListener("click", e => {
+  const ins = e.target.dataset.insp;
   if (ins) inspStart(ins);
 });
 

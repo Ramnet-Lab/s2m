@@ -7,6 +7,7 @@ mod geo;
 mod ingest;
 mod medusa;
 mod output;
+mod range;
 mod registry;
 mod squarehead;
 mod translate;
@@ -69,7 +70,7 @@ async fn main() -> Result<()> {
             // Replay: registry is listed but not connected, so give it its own
             // unused channel; the pipeline then ends when the replay ends.
             let (dummy_tx, _) = mpsc::channel(1);
-            let reg = registry::Registry::load(cfg.nodes_file.clone(), false, dummy_tx)?;
+            let reg = registry::Registry::new(false, dummy_tx);
             let path = path.clone();
             let speed = args.speed;
             tokio::spawn(async move {
@@ -79,8 +80,16 @@ async fn main() -> Result<()> {
             });
             reg
         }
-        None => registry::Registry::load(cfg.nodes_file.clone(), true, tx)?,
+        None => registry::Registry::new(true, tx),
     };
+    // Sensors come from the dashboard's device list, kept in step as it changes.
+    {
+        let path = match cfg.sensors.devices_file.is_absolute() {
+            true => cfg.sensors.devices_file.clone(),
+            false => args.config.parent().unwrap_or(std::path::Path::new(".")).join(&cfg.sensors.devices_file),
+        };
+        tokio::spawn(registry::watch(reg.clone(), path, cfg.sensors.clone()));
+    }
     let mut translator = translate::Translator::new(&cfg, reg.clone());
 
     // Raw frames fan out to dashboard stream viewers.

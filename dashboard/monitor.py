@@ -29,6 +29,8 @@ from urllib.request import Request, urlopen
 
 import websockets
 
+from recorder import Recorder
+
 try:
     import takproto  # decode TAK Protocol v2 (protobuf) mesh CoT
 except ImportError:
@@ -78,6 +80,13 @@ COT_STALE_SEC = int(os.environ.get("COT_STALE_SEC", "60"))  # drop a track unsee
 # S2M translator (Rust) local API. The S2M tab is proxied through here so the
 # dashboard keeps working when viewed remotely on PORT only.
 S2M_API = os.environ.get("S2M_API", "http://127.0.0.1:8767").rstrip("/")
+
+# Detection event recorder (map page replay): 15 s before a detection, while it
+# is active, and 15 s after. Saved under EVENTS_DIR, newest EVENTS_KEEP kept.
+EVENTS_DIR = os.environ.get("EVENTS_DIR", os.path.join(HERE, "events"))
+EVENTS_KEEP = int(os.environ.get("EVENTS_KEEP", "500"))
+EVENT_PRE_S = float(os.environ.get("EVENT_PRE_S", "15"))
+EVENT_POST_S = float(os.environ.get("EVENT_POST_S", "15"))
 
 _SYS = platform.system()
 if _SYS == "Darwin":
@@ -495,6 +504,13 @@ def classify(cot_type):
     return affil, dim
 
 
+def is_detection(uid, affil, dim):
+    """Detections are shown only as s2m's processed tracks (from its API), not
+    as CoT: skip s2m's own CoT and any non-friendly air track, such as the
+    arrays' built-in detections (HX128IPM-xxxxx.uas.*)."""
+    return uid.startswith("s2m-") or (dim == "air" and affil != "friendly")
+
+
 def _store_track(uid, cot_type, name, lat, lon, hae, course, speed):
     if not uid or lat is None or lon is None:
         return
@@ -503,6 +519,8 @@ def _store_track(uid, cot_type, name, lat, lon, hae, course, speed):
     if not (cot_type or "").startswith("a-"):
         return  # only atoms (markers/tracks), not drawings/control messages
     affil, dim = classify(cot_type)
+    if is_detection(uid, affil, dim):
+        return
     with lock:
         cot_tracks[uid] = {
             "name": name or uid, "type": cot_type, "affil": affil, "dim": dim,
@@ -591,6 +609,20 @@ def tracks_snapshot(now):
     return out
 
 
+def s2m_cues():
+    """s2m's current processed detections (cues). [] if s2m is unreachable."""
+    try:
+        with urlopen(S2M_API + "/api/cues", timeout=1) as r:
+            data = json.loads(r.read())
+        return data if isinstance(data, list) else []
+    except (URLError, OSError, ValueError):
+        return []
+
+
+recorder = Recorder(EVENTS_DIR, tracks_snapshot, s2m_cues, pre_s=EVENT_PRE_S,
+                    post_s=EVENT_POST_S, keep=EVENTS_KEEP)
+
+
 def overlays_snapshot():
     try:
         with open(OVERLAYS_FILE) as f:
@@ -604,6 +636,8 @@ def s2m_path(path):
     """Map /api/s2m/... to the s2m API path, or None if not an s2m route."""
     if path == "/api/s2m/nodes":
         return "/api/nodes"
+    if path == "/api/s2m/cues":
+        return "/api/cues"
     m = re.fullmatch(r"/api/s2m/nodes/([A-Za-z0-9_-]{1,40})(/stream)?", path)
     if m:
         return "/api/nodes/" + quote(m.group(1)) + (m.group(2) or "")
@@ -627,11 +661,7 @@ class Handler(SimpleHTTPRequestHandler):
         self.wfile.write(body)
 
     def s2m_proxy(self, method, upstream):
-        body = None
-        if method == "POST":
-            body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
-        req = Request(S2M_API + upstream, data=body, method=method,
-                      headers={"Content-Type": "application/json"} if body else {})
+        req = Request(S2M_API + upstream, method=method)
         try:
             resp = urlopen(req, timeout=None if upstream.endswith("/stream") else 5)
         except HTTPError as e:
@@ -673,6 +703,18 @@ class Handler(SimpleHTTPRequestHandler):
             self.send_json(200, tracks_snapshot(time.time()))
         elif path == "/api/overlays":
             self.send_json(200, overlays_snapshot())
+        elif path == "/api/events":
+            self.send_json(200, recorder.list())
+        elif path.startswith("/api/events/"):
+            body = recorder.get_gz(path[len("/api/events/"):])
+            if body is None:
+                return self.send_json(404, {"error": "no such event"})
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
         elif path in ("/", "/index.html"):
             self.path = "/index.html"
             super().do_GET()
@@ -682,8 +724,6 @@ class Handler(SimpleHTTPRequestHandler):
             self.send_error(404)
 
     def do_POST(self):
-        if self.path == "/api/s2m/nodes":
-            return self.s2m_proxy("POST", "/api/nodes")
         if self.path == "/api/sample-gps":
             try:
                 result = refresh_sensor_gps()
@@ -716,9 +756,6 @@ class Handler(SimpleHTTPRequestHandler):
 
     def do_DELETE(self):
         url = urlparse(self.path)
-        upstream = s2m_path(url.path)
-        if upstream and not upstream.endswith("/stream") and upstream != "/api/nodes":
-            return self.s2m_proxy("DELETE", upstream)
         if url.path != "/api/devices":
             return self.send_error(404)
         ip = parse_qs(url.query).get("ip", [""])[0]
@@ -739,6 +776,7 @@ if __name__ == "__main__":
     if COT_LISTEN:
         threading.Thread(target=cot_listener, daemon=True).start()
     load_sensor_gps()
+    threading.Thread(target=recorder.run, daemon=True).start()
     # One-shot sensor GPS sample at startup so the map isn't empty; after that it
     # only refreshes when the user clicks Refresh (no continuous streaming).
     threading.Thread(target=refresh_sensor_gps, daemon=True).start()

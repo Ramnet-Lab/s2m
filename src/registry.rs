@@ -1,14 +1,17 @@
-//! Sensor registry: which SquareHead nodes s2m pulls from. Persisted as JSON,
-//! changed at runtime through the HTTP API. Each live node runs its own task.
+//! Sensor registry: which SquareHead nodes s2m pulls from. The list is the
+//! dashboard's device list (`devices.json`, sensor group); `watch` re-reads it
+//! when it changes and connects to or drops nodes to match. Each live node
+//! runs its own task.
 
-use crate::config::{NodeCfg, PositionCfg};
+use crate::config::{NodeCfg, PositionCfg, SensorsCfg};
 use crate::ingest::{self, Frame};
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 use tokio::sync::mpsc;
 use tokio::task::AbortHandle;
 use tracing::{info, warn};
@@ -37,7 +40,6 @@ struct Entry {
 }
 
 pub struct Registry {
-    path: PathBuf,
     /// false in replay mode: nodes are listed but not connected.
     live: bool,
     tx: mpsc::Sender<Frame>,
@@ -45,47 +47,37 @@ pub struct Registry {
 }
 
 impl Registry {
-    pub fn load(path: PathBuf, live: bool, tx: mpsc::Sender<Frame>) -> Result<Arc<Self>> {
-        let cfgs: Vec<NodeCfg> = if path.exists() {
-            let text = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
-            serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?
-        } else {
-            vec![]
-        };
-        let reg = Arc::new(Self { path, live, tx, nodes: Mutex::new(BTreeMap::new()) });
-        for cfg in cfgs {
-            if let Err(e) = reg.add(cfg, false) {
-                warn!("skipping node from registry file: {e}");
+    pub fn new(live: bool, tx: mpsc::Sender<Frame>) -> Arc<Self> {
+        Arc::new(Self { live, tx, nodes: Mutex::new(BTreeMap::new()) })
+    }
+
+    /// Make the registered nodes match `want`: start new ones, stop ones that
+    /// are gone, restart ones whose settings changed. Others are left running.
+    pub fn sync(self: &Arc<Self>, want: Vec<NodeCfg>) {
+        let mut nodes = self.nodes.lock().unwrap();
+        let want: BTreeMap<String, NodeCfg> = want.into_iter().map(|c| (c.name.clone(), c)).collect();
+        nodes.retain(|name, e| {
+            let keep = want.get(name) == Some(&e.cfg);
+            if !keep {
+                if let Some(t) = e.task.take() {
+                    t.abort();
+                }
+                info!(node = %name, "unregistered");
             }
+            keep
+        });
+        for (name, cfg) in want {
+            if nodes.contains_key(&name) {
+                continue;
+            }
+            if let Err(e) = validate(&cfg) {
+                warn!(node = %name, "skipping sensor: {e}");
+                continue;
+            }
+            let task = self.live.then(|| tokio::spawn(ingest::run_node(cfg.clone(), self.tx.clone(), self.clone())).abort_handle());
+            info!(node = %cfg.name, url = %cfg.url, "registered");
+            nodes.insert(name, Entry { cfg, status: NodeStatus::default(), task });
         }
-        Ok(reg)
-    }
-
-    /// Register a node and start pulling from it. `persist` writes the file.
-    pub fn add(self: &Arc<Self>, cfg: NodeCfg, persist: bool) -> Result<(), String> {
-        validate(&cfg)?;
-        let mut nodes = self.nodes.lock().unwrap();
-        if nodes.contains_key(&cfg.name) {
-            return Err(format!("node '{}' already registered", cfg.name));
-        }
-        let task = self.live.then(|| tokio::spawn(ingest::run_node(cfg.clone(), self.tx.clone(), self.clone())).abort_handle());
-        info!(node = %cfg.name, url = %cfg.url, "registered");
-        nodes.insert(cfg.name.clone(), Entry { cfg, status: NodeStatus::default(), task });
-        if persist {
-            self.save(&nodes).map_err(|e| format!("saving registry: {e:#}"))?;
-        }
-        Ok(())
-    }
-
-    pub fn remove(&self, name: &str) -> Result<bool, String> {
-        let mut nodes = self.nodes.lock().unwrap();
-        let Some(entry) = nodes.remove(name) else { return Ok(false) };
-        if let Some(t) = entry.task {
-            t.abort();
-        }
-        info!(node = %name, "unregistered");
-        self.save(&nodes).map_err(|e| format!("saving registry: {e:#}"))?;
-        Ok(true)
     }
 
     pub fn list(&self) -> Vec<NodeView> {
@@ -106,14 +98,6 @@ impl Registry {
             f(&mut e.status);
         }
     }
-
-    fn save(&self, nodes: &BTreeMap<String, Entry>) -> Result<()> {
-        let cfgs: Vec<&NodeCfg> = nodes.values().map(|e| &e.cfg).collect();
-        let tmp = self.path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_string_pretty(&cfgs)?)?;
-        std::fs::rename(&tmp, &self.path)?;
-        Ok(())
-    }
 }
 
 fn validate(cfg: &NodeCfg) -> Result<(), String> {
@@ -132,4 +116,111 @@ fn validate(cfg: &NodeCfg) -> Result<(), String> {
         return Err("position lat/lon out of range".into());
     }
     Ok(())
+}
+
+/// One row of the dashboard's devices.json. Other fields are ignored.
+#[derive(Deserialize)]
+struct Device {
+    name: String,
+    ip: String,
+    #[serde(default)]
+    group: String,
+}
+
+/// Node name from a device name: "AS6 sensor" -> "AS6-sensor".
+fn node_name(device: &str) -> String {
+    let mut out = String::new();
+    for c in device.chars() {
+        if c.is_ascii_alphanumeric() || c == '_' {
+            out.push(c);
+        } else if !out.is_empty() && !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    out.trim_end_matches('-').chars().take(40).collect()
+}
+
+/// The sensors listed in the dashboard's device file.
+pub fn read_devices(path: &Path, cfg: &SensorsCfg) -> Result<Vec<NodeCfg>> {
+    let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    let devices: Vec<Device> = serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+    let group = cfg.group.to_ascii_lowercase();
+    let mut out: Vec<NodeCfg> = Vec::new();
+    for d in devices.into_iter().filter(|d| d.group.to_ascii_lowercase().starts_with(&group)) {
+        let name = node_name(&d.name);
+        if name.is_empty() || out.iter().any(|n| n.name == name) {
+            warn!(device = %d.name, ip = %d.ip, "skipping sensor: empty or duplicate name");
+            continue;
+        }
+        let host = if d.ip.contains(':') { format!("[{}]", d.ip) } else { d.ip };
+        out.push(NodeCfg {
+            name,
+            url: format!("ws://{host}:{}{}", cfg.port, cfg.path),
+            detectors: vec![],
+            filtered: cfg.filtered,
+            position: None,
+        });
+    }
+    Ok(out)
+}
+
+/// Load the sensors once, then keep the registry in step with the file.
+/// A file that fails to read or parse leaves the current nodes running.
+pub async fn watch(reg: Arc<Registry>, path: PathBuf, cfg: SensorsCfg) {
+    let mut seen: Option<SystemTime> = None;
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs_f64(cfg.poll_s.max(1.0)));
+    loop {
+        tick.tick().await;
+        let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+        if mtime.is_some() && mtime == seen {
+            continue;
+        }
+        match read_devices(&path, &cfg) {
+            Ok(nodes) => {
+                if seen.is_none() {
+                    info!(file = %path.display(), sensors = nodes.len(), "sensors from device list");
+                }
+                reg.sync(nodes);
+                seen = mtime;
+            }
+            Err(e) => {
+                if seen.is_some() || mtime.is_some() {
+                    warn!("sensor list: {e:#}");
+                }
+                seen = mtime;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_from_device_names() {
+        assert_eq!(node_name("AS6 sensor"), "AS6-sensor");
+        assert_eq!(node_name("AS9 (crashgate 24)"), "AS9-crashgate-24");
+        assert_eq!(node_name("  AS17 "), "AS17");
+    }
+
+    #[test]
+    fn reads_only_the_sensor_group() {
+        let dir = std::env::temp_dir().join(format!("s2m-devices-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("devices.json");
+        std::fs::write(
+            &f,
+            r#"[{"name":"AS6 sensor","ip":"10.2.60.226","group":"sensor"},
+                {"name":"AS6 on bat","ip":"10.2.60.211","group":"Radios"},
+                {"name":"AS17","ip":"10.2.60.237","group":"Sensors","lat":null,"lon":null},
+                {"name":"AS17","ip":"10.2.60.240","group":"sensor"}]"#,
+        )
+        .unwrap();
+        let n = read_devices(&f, &SensorsCfg::default()).unwrap();
+        let got: Vec<(&str, &str)> = n.iter().map(|n| (n.name.as_str(), n.url.as_str())).collect();
+        assert_eq!(got, [("AS6-sensor", "ws://10.2.60.226:8888/api/v2"), ("AS17", "ws://10.2.60.237:8888/api/v2")]);
+        assert!(n.iter().all(|n| n.filtered));
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }

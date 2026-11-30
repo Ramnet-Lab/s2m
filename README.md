@@ -9,16 +9,14 @@ cp s2m.example.toml s2m.toml   # edit outputs; set [medusa]
 cargo run --release -- --config s2m.toml --print
 ```
 
-Then start the dashboard (`dashboard/`, see its README) and use the **S2M** tab to add the sensors to pull from. They are saved in `nodes.json`.
+Then start the dashboard (`dashboard/`, see its README). s2m pulls from every device in the dashboard's **sensor** group (`dashboard/devices.json`, `[sensors]` in the config) at `ws://{ip}:8888/api/v2`. Add, rename or remove sensors on the Status tab and s2m connects or disconnects within `poll_s` seconds. There is no separate s2m sensor list.
 
 ## Dashboard
 
 `dashboard/` is the Network Status dashboard (copied from `AMP5_Status`, Python `monitor.py` plus `index.html`, port 8766). Its **S2M** tab talks to s2m's local API through `monitor.py` (env `S2M_API`, default `http://127.0.0.1:8767`), so it still works when the dashboard is viewed remotely.
 
-- **Add sensor**: pick a device from the Status tab's `sensor…` group, or enter a name and WebSocket URL. s2m connects immediately and saves it to `nodes.json`.
 - **Status per sensor**: connected or not, frame count, last frame, detectors subscribed, last error.
 - **Inspect**: a live view of the raw WebSocket frames s2m is receiving from that sensor, with filter, pause and clear. It taps s2m's own connection, so it doesn't open another one to the sensor.
-- **Remove**: stops pulling from the sensor.
 
 Flags:
 
@@ -68,7 +66,7 @@ Not known from the SDK (ask the MEDUSA team, see `TODO.md`): which category an a
 
 `src/fuse.rs`. Each target is one track with one uid:
 
-- **single**: one node hears it. The output is the bearing, with a point at the assumed range along it (`range_source` `assumed`), or at the last fused range if it was fused before (`last_fix`).
+- **single**: one node hears it. The output is the bearing, with a point along it at the range from the array's own range model (`range_source` `estimate`, see below), the fixed `[range] assumed_m` if the node has no recent model (`assumed`), or the last fused range if it was fused before (`last_fix`).
 - **fused**: two or more nodes hear it. The bearings are triangulated (weighted least squares on azimuth and elevation), then a constant-velocity Kalman filter takes each node's bearing as it arrives. The filter allows for sound travel time: a node hears where the drone was `range / 343 m/s` ago.
 
 What keeps ghost tracks out:
@@ -84,7 +82,7 @@ Bearing accuracy comes from `[bearing]`: tables of sigma versus elevation, by de
 
 ## What it does now
 
-- One WebSocket per registered node. Sends `ListDetectors`, then per detector: `GetDetectorPosition` and `InitStream` for `OnDetectorPosition`, `OnDetectorOrientation`, `CandidateAdded/Updated/Removed`, `DetectorRangeEstimate`. Reconnects with backoff.
+- One WebSocket per sensor in the dashboard's device list (node name = device name with spaces as `-`, e.g. `AS6-sensor`). Sends `ListDetectors`, then per detector: `GetDetectorPosition` and `InitStream` for `OnDetectorPosition`, `OnDetectorOrientation`, `CandidateAdded/Updated/Removed`, `DetectorRangeEstimate`. Reconnects with backoff.
 - Each candidate update is a bearing (`absoluteAzimuth`/`absoluteElevation`) from the sensor, fed to the fusion above. Track output is throttled to `[fuse] interval_s` per track.
 - Search cues (`src/cue.rs`) follow each track update: a single-node track's cue is DiscoToCam's search box (bearing +- `sigma_multiplier` sigma, between min range and where the bearing hits max range, the ceiling or the ground); a fused track's cue is the fix with its errors. Cue uids follow track uids.
 - A track is dropped `coast_s` after its last update once no candidate feeds it (removed by the node, or silent for 5 s). CoT gets a `t-x-d-d` delete, REST a `drop`; MEDUSA gets nothing (no delete in the SDK).
@@ -101,7 +99,7 @@ Bearing accuracy comes from `[bearing]`: tables of sigma versus elevation, by de
 
 See `TODO.md`. Main ones:
 
-- `DetectorRangeEstimate` is subscribed and recorded but not parsed, because its data schema is undocumented.
+- `DetectorRangeEstimate` is undocumented. s2m reads it (`src/range.rs`) as a per-direction curve of detection probability versus distance, in the array's relative frame (the arrays report pan 0, so its "absolute" directions are not north-referenced), and matches it to a candidate's relative azimuth/elevation. Single-array tracks use it for range, error and the end of the search box. Confirm the meaning with SquareHead.
 - Az/el are assumed to be degrees. The datum of node altitude (HAE vs MSL) is not stated in the doc.
 - Node clocks must agree for fusion (bearings are paired and filtered by node timestamps).
 - Bearing accuracy tables are a model, not measurements. Wrong tables make fusion either refuse to pair (too small) or call more pairings ambiguous (too large).
