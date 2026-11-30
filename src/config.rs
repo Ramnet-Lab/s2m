@@ -12,9 +12,14 @@ pub struct Config {
     #[serde(default)]
     pub range: RangeCfg,
     #[serde(default)]
+    pub bearing: BearingCfg,
+    #[serde(default)]
     pub cue: CueCfg,
+    #[serde(default)]
+    pub fuse: FuseCfg,
     pub cot: Option<CotCfg>,
     pub rest: Option<RestCfg>,
+    pub medusa: Option<MedusaCfg>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -55,7 +60,7 @@ pub struct PositionCfg {
 }
 
 /// Fallback range used until DetectorRangeEstimate is decoded.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct RangeCfg {
     pub assumed_m: f64,
     /// Horizontal error reported with an assumed-range point.
@@ -68,12 +73,71 @@ impl Default for RangeCfg {
     }
 }
 
-/// Search cue geometry. Heights are relative to the detecting sensor.
+/// Acoustic bearing accuracy (1 sigma, degrees) versus measured elevation, as
+/// `[[elevation_deg, sigma_deg], ...]`, linearly interpolated and held flat
+/// beyond the ends. Used for search boxes and for pairing and fusion gates.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct BearingCfg {
+    pub azimuth_sigma: SigmaTable,
+    pub elevation_sigma: SigmaTable,
+}
+
+impl Default for BearingCfg {
+    /// DiscoToCam's napkin model of a flat array with 2 deg broadside accuracy:
+    /// elevation is poor near the horizon, azimuth poor near the zenith.
+    fn default() -> Self {
+        let t = |v: &[[f64; 2]]| SigmaTable::try_from(v.to_vec()).expect("valid default table");
+        Self {
+            azimuth_sigma: t(&[[0.0, 2.0], [30.0, 2.3], [45.0, 2.8], [60.0, 4.0], [70.0, 5.8], [80.0, 11.5], [85.0, 23.0], [90.0, 90.0]]),
+            elevation_sigma: t(&[[0.0, 15.2], [5.0, 11.0], [10.0, 8.2], [15.0, 6.4], [20.0, 5.2], [30.0, 3.8], [45.0, 2.8], [60.0, 2.3], [90.0, 2.0]]),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(try_from = "Vec<[f64; 2]>")]
+pub struct SigmaTable(Vec<[f64; 2]>);
+
+impl TryFrom<Vec<[f64; 2]>> for SigmaTable {
+    type Error = String;
+    fn try_from(v: Vec<[f64; 2]>) -> Result<Self, String> {
+        if v.is_empty() {
+            return Err("sigma table is empty".into());
+        }
+        if v.windows(2).any(|w| w[1][0] <= w[0][0]) {
+            return Err("sigma table elevations must increase".into());
+        }
+        if v.iter().any(|p| p[1].is_nan() || p[1] <= 0.0) {
+            return Err("sigma table values must be positive".into());
+        }
+        Ok(Self(v))
+    }
+}
+
+impl SigmaTable {
+    pub fn at(&self, el_deg: f64) -> f64 {
+        let v = &self.0;
+        if el_deg <= v[0][0] {
+            return v[0][1];
+        }
+        for w in v.windows(2) {
+            if el_deg <= w[1][0] {
+                let f = (el_deg - w[0][0]) / (w[1][0] - w[0][0]);
+                return w[0][1] + f * (w[1][1] - w[0][1]);
+            }
+        }
+        v[v.len() - 1][1]
+    }
+}
+
+/// Search volume. Heights are relative to the detecting sensor. Also bounds
+/// where a fused position may plausibly be.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct CueCfg {
-    /// 1-sigma acoustic bearing error, applied to azimuth and elevation.
-    pub bearing_sigma_deg: f64,
+    /// Search boxes span the measured bearing +- this many sigma.
+    pub sigma_multiplier: f64,
     /// Search the bearing ray from this slant range...
     pub min_range_m: f64,
     /// ...out to this one (further cut by ceiling and floor).
@@ -82,26 +146,39 @@ pub struct CueCfg {
     pub ceiling_m: f64,
     /// Ground level below the sensor (array mount height).
     pub floor_m: f64,
-    /// Bearings from different nodes this close in time may be fused.
-    pub correlate_window_s: f64,
-    /// Rays may miss each other by this much plus sigma x range and still fuse.
-    pub gate_m: f64,
-    /// At most one cue per candidate (or fix) per this many seconds.
-    pub interval_s: f64,
 }
 
 impl Default for CueCfg {
     fn default() -> Self {
-        Self {
-            bearing_sigma_deg: 3.0,
-            min_range_m: 20.0,
-            max_range_m: 1000.0,
-            ceiling_m: 400.0,
-            floor_m: 5.0,
-            correlate_window_s: 2.0,
-            gate_m: 30.0,
-            interval_s: 1.0,
-        }
+        Self { sigma_multiplier: 2.0, min_range_m: 20.0, max_range_m: 1000.0, ceiling_m: 400.0, floor_m: 5.0 }
+    }
+}
+
+/// Multi-node correlation and fusion.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct FuseCfg {
+    /// Bearings from different nodes this close in time (node clocks) may be paired.
+    pub window_s: f64,
+    /// Two nodes' candidates must pair up, unambiguously, for this long before
+    /// they become one fused track.
+    pub confirm_s: f64,
+    /// A new candidate waits this long for another node to explain it before it
+    /// goes out as a single-node track. Keep above confirm_s.
+    pub hold_s: f64,
+    /// A fused track coasts this long without updates, and keeps its 3D
+    /// estimate this long after only one node still hears it.
+    pub coast_s: f64,
+    /// Typical target speed. Widens pairing gates for timing and sound travel
+    /// differences between nodes, and sets the initial velocity uncertainty.
+    pub target_speed_mps: f64,
+    /// At most one output per track per this many seconds.
+    pub interval_s: f64,
+}
+
+impl Default for FuseCfg {
+    fn default() -> Self {
+        Self { window_s: 2.0, confirm_s: 0.5, hold_s: 1.0, coast_s: 5.0, target_speed_mps: 15.0, interval_s: 0.5 }
     }
 }
 
@@ -125,11 +202,36 @@ pub struct RestCfg {
     pub bearer_token: Option<String>,
 }
 
+/// MEDUSA 3 Client Manager REST API (client SDK 1.0.0).
+#[derive(Debug, Clone, Deserialize)]
+pub struct MedusaCfg {
+    /// Base URL, e.g. http://10.0.0.20:28456
+    pub url: String,
+    /// JWT issued by the MEDUSA provider, sent as `Authorization: Bearer`.
+    pub jwt: String,
+    /// Device category: UI, RADAR or EOIR. The SDK lists no acoustic category.
+    #[serde(default = "default_category")]
+    pub category: String,
+    /// Producer instance id (a UUID), sent as `instanceID`. Random per run if unset.
+    pub instance_id: Option<String>,
+    /// `TrackIdentity.environment` and `.identity` codes sent with every track.
+    #[serde(default = "one")]
+    pub environment: i64,
+    #[serde(default = "one")]
+    pub identity: i64,
+}
+
 fn default_nodes_file() -> PathBuf {
     "nodes.json".into()
 }
 fn yes() -> bool {
     true
+}
+fn one() -> i64 {
+    1
+}
+fn default_category() -> String {
+    "RADAR".into()
 }
 fn default_cot_type() -> String {
     "a-u-A-M-F-Q".into()
@@ -148,4 +250,25 @@ pub fn load(path: &Path) -> Result<Config> {
     let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     let cfg: Config = toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
     Ok(cfg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn example_config_parses() {
+        let cfg: Config = toml::from_str(include_str!("../s2m.example.toml")).unwrap();
+        assert_eq!(cfg.cue.sigma_multiplier, 2.0);
+        assert_eq!(cfg.fuse.hold_s, 1.0);
+        assert!(cfg.medusa.is_none());
+    }
+
+    #[test]
+    fn sigma_table_interpolates_and_holds_ends() {
+        let t = SigmaTable::try_from(vec![[0.0, 15.0], [10.0, 5.0], [90.0, 2.0]]).unwrap();
+        assert_eq!((t.at(-5.0), t.at(5.0), t.at(10.0), t.at(95.0)), (15.0, 10.0, 5.0, 2.0));
+        assert!(SigmaTable::try_from(vec![[10.0, 1.0], [5.0, 1.0]]).is_err());
+        assert!(SigmaTable::try_from(vec![[0.0, 0.0]]).is_err());
+    }
 }

@@ -1,0 +1,3 @@
+[submodule "integrations_docs/discotocam"]
+	path = integrations_docs/discotocam
+	url = https://github.com/Ramnet-Lab/discotocam.git

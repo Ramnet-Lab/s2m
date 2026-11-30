@@ -2,8 +2,10 @@ mod api;
 mod config;
 mod cot;
 mod cue;
+mod fuse;
 mod geo;
 mod ingest;
+mod medusa;
 mod output;
 mod registry;
 mod squarehead;
@@ -18,7 +20,7 @@ use std::sync::Arc;
 use tokio::sync::{broadcast, mpsc};
 use tracing::info;
 
-/// SquareHead array server to MEDUSA C2 translator (CoT + REST JSON).
+/// SquareHead array server to MEDUSA C2 translator (MEDUSA REST, CoT, generic REST JSON).
 #[derive(Parser)]
 struct Args {
     /// TOML config file.
@@ -52,6 +54,10 @@ async fn main() -> Result<()> {
         None => None,
     };
     let rest = cfg.rest.take().map(output::RestOut::new);
+    let medusa = match cfg.medusa.take() {
+        Some(m) => Some(medusa::MedusaOut::new(m, cfg.cue.sigma_multiplier)?),
+        None => None,
+    };
     let mut record = match &args.record {
         Some(p) => Some(std::io::BufWriter::new(std::fs::OpenOptions::new().create(true).append(true).open(p)?)),
         None => None,
@@ -89,18 +95,26 @@ async fn main() -> Result<()> {
         });
     }
 
+    // Live: time out tracks even when no frames arrive. Replay runs on the
+    // recording's clock only.
+    let live = args.replay.is_none();
+    let mut ticker = tokio::time::interval(std::time::Duration::from_secs(1));
     loop {
-        let frame = tokio::select! {
-            f = rx.recv() => match f { Some(f) => f, None => break },
+        let events = tokio::select! {
+            f = rx.recv() => {
+                let Some(frame) = f else { break };
+                if let Some(w) = record.as_mut() {
+                    serde_json::to_writer(&mut *w, &frame)?;
+                    w.write_all(b"\n")?;
+                    w.flush()?;
+                }
+                let events = translator.handle(&frame);
+                let _ = frames_tx.send(Arc::new(frame)); // Err only means no viewers
+                events
+            }
+            _ = ticker.tick(), if live => translator.tick(chrono::Utc::now()),
             _ = tokio::signal::ctrl_c() => { info!("shutting down"); break }
         };
-        if let Some(w) = record.as_mut() {
-            serde_json::to_writer(&mut *w, &frame)?;
-            w.write_all(b"\n")?;
-            w.flush()?;
-        }
-        let events = translator.handle(&frame);
-        let _ = frames_tx.send(Arc::new(frame)); // Err only means no viewers
         for ev in events {
             if let translate::Event::Cue(c) = &ev {
                 cues.put(c);
@@ -113,6 +127,9 @@ async fn main() -> Result<()> {
             }
             if let Some(r) = &rest {
                 r.send(&ev);
+            }
+            if let Some(m) = &medusa {
+                m.send(&ev);
             }
         }
     }

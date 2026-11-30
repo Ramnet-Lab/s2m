@@ -1,26 +1,33 @@
 # S2M: SquareHead to MEDUSA translator
 
-Translate the SquareHead array server WebSocket JSON API (`integrations_docs/array_server-doc_sw-6.5.516.html`, sw 6.5.516) into formats MEDUSA C2 can ingest: CoT and REST JSON.
+Translate the SquareHead array server WebSocket JSON API (`integrations_docs/array_server-doc_sw-6.5.516.html`, sw 6.5.516) into tracks for MEDUSA C2: MEDUSA 3 REST (client SDK 1.0.0), plus CoT and generic REST JSON.
 
 ## Decisions so far
 
-- Outputs: CoT and REST JSON, both.
+- Outputs: MEDUSA 3 REST per the client SDK (`integrations_docs/MADUSA_v1.0.0 2`), CoT and generic REST JSON.
 - Use `absoluteAzimuth` / `absoluteElevation` (true north / true horizon). Requires node orientation mode other than `UseRelative`.
 - Single-node position: `DetectorRangeEstimate` range probabilities projected along the az/el ray.
   `horiz = r*cos(el)`, `alt = sensor_alt + r*sin(el)`. Clip to ground and altitude ceiling, renormalize, report best range with `ce`/`le` from the distribution spread.
-- Multi-node (2+ correlated nodes) gives true 3D fix; correlation gated on ray miss distance and altitude agreement, with acoustic propagation delay compensation (~343 m/s).
+- Multi-node (2+ correlated nodes) gives a true 3D fix. Correlation and fusion live in s2m (decided 2026-11-30) so MEDUSA gets one track per drone, never one per node or a ghost: unambiguous pairing only, time-confirmed, Kalman filter with sound delay compensation (343 m/s). See README "Fusion".
 - Single-node camera cue: bearing ray bounded to a segment, converted to a pan/tilt search arc per distributed camera.
-- Fusion and camera cueing may belong in MEDUSA; keep translator thin, fusion modules optional until MEDUSA capabilities are known.
+- Single-node search box and bearing accuracy model (sigma vs elevation) from DiscoToCam (`integrations_docs/discotocam`, submodule).
 - Rust (tokio), TOML config. Crate in repo root; see README.md.
 
 ## Open questions (MEDUSA side)
 
-- [ ] Does MEDUSA ingest bearing-only / line-of-bearing reports? Format?
-- [ ] Does MEDUSA triangulate bearings from multiple sensors itself?
+- [x] REST: ingest endpoint, schema, auth? `POST /api/v1/Tracks?instanceID=&category=`, OmniTrack JSON array, JWT Bearer (from the SDK; see README "Sending to MEDUSA").
+- [ ] JWT for our deployment, and the Client Manager host/port.
+- [ ] Category for an acoustic sensor: the SDK lists only UI, RADAR and EOIR (s2m defaults to RADAR).
+- [ ] What makes repeated POSTs update one track rather than create new ones: the alias (`Operator`/`Callsign` = s2m uid), `instanceID`, or something else? Critical for no ghost tracks in MEDUSA.
+- [ ] How is a track removed? No delete in the SDK; what is MEDUSA's age-out time?
+- [ ] `TrackIdentity.environment` / `identity` codes for an unknown small UAV (s2m sends 1/1).
+- [ ] Is `Parametric.lineOfBearing` displayed? Units and meaning of `accuracyDegrees`, `sectorWidth`, `typeOfBearing`.
+- [ ] `circularError` / `linearError`: 1 sigma, CEP or 95 %? (s2m sends 1 sigma.) Is `mslAltitude` required (s2m sends 0)?
+- [ ] Update rate MEDUSA wants per track (s2m: `[fuse] interval_s`, 0.5 s), REST or the WebSocket.
+- [ ] Register the nodes as MEDUSA devices (`POST /api/v1/devices`) so they show on the map?
+- [ ] Does MEDUSA triangulate bearings from multiple sensors itself? (s2m now does.)
 - [ ] Can MEDUSA cue a camera from a bearing/line, or only from a point?
 - [ ] CoT: which types, transport (UDP multicast / TCP), port MEDUSA listens on?
-- [ ] REST: ingest endpoint, schema, auth?
-- [ ] Altitude reference wanted: HAE or MSL?
 
 ## Open questions (SquareHead side)
 
@@ -37,9 +44,11 @@ Translate the SquareHead array server WebSocket JSON API (`integrations_docs/arr
 2. [x] Replay tool: feed recorded JSONL back through the pipeline.
 3. [ ] Decode `DetectorRangeEstimate` data format from recordings (schema is undocumented); work out how to link it to candidates (likely by direction).
 4. [x] WebSocket ingest (one connection per array server, auto-reconnect) and normalized detection model. Tested against mock server only.
-5. [ ] (currently fixed assumed range) Range distribution to 3D point + altitude with `ce`/`le`; per-candidate Kalman filter.
+5. [~] Kalman filter per fused track: done. Single-node range is still the fixed assumed range (or the last fused range); range distribution to 3D point once `DetectorRangeEstimate` is understood.
 6. [x] CoT output over UDP (default `a-u-A-M-F-Q`, multicast `239.2.3.1:6969`; TCP not yet); delete/stale on `CandidateRemoved`.
-7. [x] REST JSON output (generic configurable POST until MEDUSA schema is known).
+7. [x] REST JSON output (generic configurable POST).
+8. [x] MEDUSA REST output (`[medusa]`, `src/medusa.rs`). Not yet run against a real Client Manager.
+9. [x] Multi-node correlation and fusion (`src/fuse.rs`).
 
 ## Dashboard
 
@@ -50,8 +59,9 @@ Translate the SquareHead array server WebSocket JSON API (`integrations_docs/arr
 
 ## Later (depends on MEDUSA answers)
 
-- [ ] Multi-node correlation and 3D triangulation with acoustic delay compensation and geometry-based error inflation.
-- [ ] Multi-node simulator (synthetic drone paths, fake SquareHead frames with acoustic delay).
+- [ ] Multi-node simulator for replay (synthetic drone paths, fake SquareHead frames with acoustic delay). `samples/gen_two_node.py` covers one drone; the fusion tests synthesize more. DiscoToCam's `discovair-sim` serves fake arrays on the real WebSocket API and may be reusable.
+- [ ] Two nodes, two drones: pairings are usually ambiguous at low elevation, so s2m reports bearings. Resolving it from motion over time (multi-hypothesis) if needed.
+- [ ] Measure bearing accuracy versus elevation on real nodes to replace the `[bearing]` model tables.
 - [ ] Single-node camera arc cues: per-camera pan/tilt arc, required FOV, sweep plan, camera ranking; camera YAML config.
 - [ ] Point cues from fused tracks with slew lead prediction.
 - [ ] Optional direct camera control adapter (ONVIF PTZ).
@@ -66,11 +76,10 @@ Translate the SquareHead array server WebSocket JSON API (`integrations_docs/arr
 
 ## Search cues for MEDUSA (built 2026-11-25)
 - `src/cue.rs`. Camera-agnostic: s2m lists no cameras; cameras behind MEDUSA cue from the geometry.
-- One node: a search cone along the bearing (start, end, aim and 16 points, each lat/lon/hae with a radius), clipped by max range, ceiling and ground.
-- Two or more nodes: a fix (least-squares intersection of rays, gated) with an error radius and the time gap between the bearings used.
-- Tested on `samples/two_node.jsonl` (made by `samples/gen_two_node.py`): fix height within 0.3 m.
+- One node: DiscoToCam's search box along the bearing (start, end, aim and 16 points, each lat/lon/hae with half width, bottom and top), sigmas from `[bearing]`, clipped by max range, ceiling and ground. (Changed 2026-11-30 from a cone with one radius.)
+- Fused track: the fix with its 1-sigma errors, course and speed. Cue uids follow track uids (2026-11-30; the old fix uid changed with the set of candidates behind it).
 - [ ] How MEDUSA wants a cue: REST body, CoT (fix as a point, ray as a line or polygon), or something else.
 - [ ] Show cues on the dashboard (proxy `/api/cues`, draw the ray and the fix on the map).
-- [ ] Bearings from different nodes are paired by detection timestamp. Node clocks must agree, and sound takes about 1.5 s to travel 500 m, so a moving drone's fix is biased. Compensate for propagation delay once real multi-node data exists.
-- [ ] Error estimate is crude (sigma x farthest range). Use geometry (GDOP) instead.
+- [~] Bearings from different nodes are paired by detection timestamp, so node clocks must agree. Sound delay is now compensated in the filter; check it on real multi-node data.
+- [x] Error estimate from geometry (weighted least-squares covariance, then the filter's).
 - [ ] Single-node range cut-off could use DetectorRangeEstimate once its meaning is known.

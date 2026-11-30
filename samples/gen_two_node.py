@@ -1,6 +1,7 @@
 """Generate samples/two_node.jsonl: two SquareHead nodes 600 m apart hear a
 drone flying east at 15 m/s, 120 m above node "north". Node "east" only
-hears it from t=3 s. 10 Hz candidate updates, as live nodes send.
+hears it from t=3 s. 10 Hz candidate updates, as live nodes send. Each
+bearing points where the drone was when the sound left it (343 m/s).
 
 Run: python3 samples/gen_two_node.py
 """
@@ -27,6 +28,18 @@ def look(a, b):
     return math.degrees(math.atan2(d[0], d[1])) % 360, math.degrees(math.atan2(d[2], math.hypot(d[0], d[1])))
 
 
+def target(t):
+    return (100 + 15 * (t - 1), 400, 120)
+
+
+def heard(p, t):
+    """Where the drone was when the sound a node at p hears at time t left it."""
+    te = t
+    for _ in range(5):
+        te = t - math.dist(p, target(te)) / 343.0
+    return target(te)
+
+
 def ts(t):
     return f"2026-11-25T14:00:{t:09.6f}Z"
 
@@ -40,11 +53,10 @@ for n, p in nodes.items():
 seen = set()
 for i in range(81):  # 8 s at 10 Hz
     t = 1 + i / 10
-    tgt = (100 + 15 * i / 10, 400, 120)
     for n, p in nodes.items():
         if n == "east" and t < 3:
             continue
-        az, el = look(p, tgt)
+        az, el = look(p, heard(p, t))
         stream = "CandidateUpdated" if n in seen else "CandidateAdded"
         seen.add(n)
         out.append({"node": n, "recv": ts(t + 0.01), "msg": {"ok": True, "stream": stream, "streamId": stream + "_d-" + n, "data": {

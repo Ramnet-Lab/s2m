@@ -10,33 +10,59 @@ nodes_file = "nodes.json"
 
 # Local HTTP API used by the dashboard. Keep on loopback; the dashboard
 # proxies it. Endpoints: GET/POST /api/nodes, DELETE /api/nodes/{name},
-# GET /api/nodes/{name}/stream (Server-Sent Events of raw frames).
+# GET /api/nodes/{name}/stream (Server-Sent Events of raw frames), GET /api/cues.
 [api]
 bind = "127.0.0.1:8767"
 
-# Fallback until DetectorRangeEstimate is decoded: point placed at this slant
-# range along the bearing, with ce_m horizontal error.
+# Single-node tracks: a bearing has no range, so the point is placed this far
+# along it (until DetectorRangeEstimate is decoded), with ce_m horizontal error.
+# A track that was fused and lost its second node uses its last fused range.
 [range]
 assumed_m = 300.0
 ce_m = 300.0
 
-# Search cues for MEDUSA, camera-agnostic: cameras behind MEDUSA turn these
-# into their own pan/tilt.
-# One node: a search cone along the bearing ray, as points (lat/lon/hae) with a
-# radius each, from min_range_m out to max_range_m, cut short where it reaches
-# ceiling_m above the sensor or floor_m below it (the ground).
-# Two or more nodes whose rays pass within gate_m (+ 2 x sigma x range) and
-# correlate_window_s: a fix (lat/lon/hae) with an error radius.
+# Bearing accuracy (1 sigma, degrees) versus measured elevation,
+# [[elevation_deg, sigma_deg], ...], linearly interpolated. Sizes the search
+# boxes and the pairing and fusion gates. These are DiscoToCam's napkin values
+# for a flat array with 2 deg broadside accuracy: elevation is poor near the
+# horizon (15 deg), azimuth poor near the zenith. Replace with measured values.
+[bearing]
+azimuth_sigma = [[0.0, 2.0], [30.0, 2.3], [45.0, 2.8], [60.0, 4.0], [70.0, 5.8], [80.0, 11.5], [85.0, 23.0], [90.0, 90.0]]
+elevation_sigma = [[0.0, 15.2], [5.0, 11.0], [10.0, 8.2], [15.0, 6.4], [20.0, 5.2], [30.0, 3.8], [45.0, 2.8], [60.0, 2.3], [90.0, 2.0]]
+
+# Search volume, camera-agnostic: cameras behind MEDUSA turn cues into their
+# own pan/tilt. A single-node track's cue is a box around the bearing,
+# +- sigma_multiplier sigma, from min_range_m out to max_range_m, cut short
+# where the bearing reaches ceiling_m above the sensor or floor_m below it
+# (the ground). The same limits bound where a fused position may be.
 # Cues go to [rest] as {"type":"cue",...}, to --print, and to GET /api/cues.
 [cue]
-bearing_sigma_deg = 3.0
+sigma_multiplier = 2.0
 min_range_m = 20.0
 max_range_m = 1000.0
 ceiling_m = 400.0
 floor_m = 5.0
-correlate_window_s = 2.0
-gate_m = 30.0
-interval_s = 1.0
+
+# Multi-node correlation and fusion. Every target is one track with one uid.
+# Two nodes' candidates fuse only when each is the other's only plausible
+# partner (a third node can break a tie) and they agree for confirm_s.
+[fuse]
+window_s = 2.0          # bearings this close in time (node clocks) may pair
+confirm_s = 0.5         # unambiguous agreement needed before fusing
+hold_s = 1.0            # a new candidate waits this long before going out alone
+coast_s = 5.0           # fused track kept this long without updates / with one node
+target_speed_mps = 15.0 # widens gates for timing and sound travel differences
+interval_s = 0.5        # at most one output per track per this many seconds
+
+# MEDUSA 3 Client Manager (client SDK 1.0.0). Tracks are POSTed to
+# {url}/api/v1/Tracks?instanceID=...&category=... with the JWT as a Bearer token.
+# [medusa]
+# url = "http://medusa.local:28456"
+# jwt = "..."                 # issued by the MEDUSA provider
+# category = "RADAR"          # UI, RADAR or EOIR; the SDK has no acoustic category
+# instance_id = "..."         # fixed UUID for this s2m; random per run if unset
+# environment = 1             # TrackIdentity codes, confirm with MEDUSA
+# identity = 1
 
 # CoT over UDP. Multicast address or unicast host:port.
 [cot]
@@ -46,7 +72,7 @@ how = "m-r"
 stale_s = 10
 multicast_ttl = 1
 
-# Generic JSON POST until MEDUSA's schema is known.
+# Generic JSON POST of every event (tracks, drops, cues).
 # [rest]
-# url = "http://medusa.local/api/ingest"
+# url = "http://example.local/api/ingest"
 # bearer_token = "..."

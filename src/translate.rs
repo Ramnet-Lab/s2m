@@ -1,12 +1,12 @@
-//! Turn SquareHead frames into normalized track events.
+//! Turn SquareHead frames into fused track events.
 
-use crate::config::Config;
-use crate::cue::{Bearing, Cue, Cuer};
-use crate::registry::Registry;
-use crate::geo;
+use crate::config::{BearingCfg, Config, CueCfg};
+use crate::cue::{self, Cue};
+use crate::fuse::{Bearing, Fuser};
 use crate::ingest::Frame;
+use crate::registry::Registry;
 use crate::squarehead::{self, Candidate, Inbound};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDateTime, Utc};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -19,30 +19,55 @@ pub struct SensorPose {
     pub hae: f64,
 }
 
+/// One target, as sent to MEDUSA, CoT and REST.
 #[derive(Debug, Clone, Serialize)]
 pub struct Track {
+    /// Stable for the life of the target, whichever nodes hear it.
     pub uid: String,
+    /// "single": one node's bearing, point placed at `range_source` range.
+    /// "fused": two or more nodes, triangulated and filtered.
+    pub kind: &'static str,
+    /// Time of the estimate, node clock.
+    pub time: DateTime<Utc>,
+    pub lat: f64,
+    pub lon: f64,
+    pub hae: f64,
+    /// 1-sigma horizontal (major axis) and vertical error, metres.
+    pub ce_m: f64,
+    pub le_m: f64,
+    /// Fused tracks: ground course (deg true) and speed (m/s).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub course_deg: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub speed_mps: Option<f64>,
+    /// "assumed" (configured range), "last_fix" (range from the last fused
+    /// estimate) or "triangulated".
+    pub range_source: &'static str,
+    pub confidence: f64,
+    /// The bearings behind this track, one per node.
+    pub sources: Vec<Source>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Source {
     pub node: String,
     pub detector: String,
     pub candidate: String,
     /// Detection time from the node clock (falls back to arrival time).
     pub time: DateTime<Utc>,
+    pub sensor: SensorPose,
     pub abs_azimuth_deg: f64,
     pub abs_elevation_deg: f64,
     pub rel_azimuth_deg: f64,
     pub rel_elevation_deg: f64,
+    /// 1-sigma bearing accuracy assumed at this elevation.
+    pub azimuth_sigma_deg: f64,
+    pub elevation_sigma_deg: f64,
     pub confidence: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub threshold: Option<f64>,
-    pub sensor: SensorPose,
-    /// Estimated target point along the bearing ray.
-    pub lat: f64,
-    pub lon: f64,
-    pub hae: f64,
+    /// Slant range from this sensor to the track point.
     pub range_m: f64,
-    /// "assumed" until DetectorRangeEstimate is decoded.
-    pub range_source: &'static str,
-    pub ce_m: f64,
-    pub le_m: f64,
 }
 
 #[derive(Debug, Clone)]
@@ -54,12 +79,11 @@ pub enum Event {
 
 pub struct Translator {
     reg: Arc<Registry>,
-    assumed_range_m: f64,
-    ce_m: f64,
     poses: HashMap<(String, String), SensorPose>,
-    /// Live candidates per node, so removals only fire for tracks we emitted.
-    active: HashMap<(String, String), String>,
-    cuer: Cuer,
+    fuser: Fuser,
+    cue: CueCfg,
+    noise: BearingCfg,
+    interval_s: f64,
 }
 
 pub fn uid(node: &str, candidate: &str) -> String {
@@ -70,45 +94,50 @@ impl Translator {
     pub fn new(cfg: &Config, reg: Arc<Registry>) -> Self {
         Self {
             reg,
-            assumed_range_m: cfg.range.assumed_m,
-            ce_m: cfg.range.ce_m,
             poses: HashMap::new(),
-            active: HashMap::new(),
-            cuer: Cuer::new(cfg.cue.clone()),
+            fuser: Fuser::new(cfg.fuse.clone(), cfg.bearing.clone(), cfg.cue.clone(), &cfg.range),
+            cue: cfg.cue.clone(),
+            noise: cfg.bearing.clone(),
+            interval_s: cfg.fuse.interval_s,
         }
     }
 
     pub fn handle(&mut self, f: &Frame) -> Vec<Event> {
-        match squarehead::parse(&f.msg) {
+        let mut out = match squarehead::parse(&f.msg) {
             Inbound::DetectorPosition { detector, pos } => {
                 let pose = SensorPose { lat: pos.lat, lon: pos.lon, hae: pos.alt };
                 self.poses.insert((f.node.clone(), detector), pose);
                 vec![]
             }
-            Inbound::Candidate(c) => {
-                let Some(t) = self.candidate(&f.node, f.recv, c) else { return vec![] };
-                let cue = self.cuer.bearing(Bearing {
-                    node: t.node.clone(),
-                    candidate: t.candidate.clone(),
-                    time: t.time,
-                    sensor: (t.sensor.lat, t.sensor.lon, t.sensor.hae),
-                    az_deg: t.abs_azimuth_deg,
-                    el_deg: t.abs_elevation_deg,
-                });
-                let mut out = vec![Event::Track(Box::new(t))];
-                out.extend(cue.map(|c| Event::Cue(Box::new(c))));
-                out
-            }
-            Inbound::CandidateRemoved { candidate } => {
-                self.cuer.remove(&f.node, &candidate);
-                self.active
-                    .remove(&(f.node.clone(), candidate.clone()))
-                    .map(|_| Event::Drop { uid: uid(&f.node, &candidate) })
-                    .into_iter()
-                    .collect()
-            }
+            Inbound::Candidate(c) => match self.bearing(&f.node, f.recv, c) {
+                Some(b) => self.fuser.bearing(b),
+                None => vec![],
+            },
+            Inbound::CandidateRemoved { candidate } => self.fuser.remove(&f.node, &candidate),
             _ => vec![],
+        };
+        out.extend(self.fuser.tick(f.recv));
+        self.with_cues(out)
+    }
+
+    /// Timeouts when no frames arrive. `now` is the local clock.
+    pub fn tick(&mut self, now: DateTime<Utc>) -> Vec<Event> {
+        let out = self.fuser.tick(now);
+        self.with_cues(out)
+    }
+
+    /// Follow each track update with its search cue.
+    fn with_cues(&self, events: Vec<Event>) -> Vec<Event> {
+        let mut out = Vec::with_capacity(events.len() * 2);
+        for ev in events {
+            let c = match &ev {
+                Event::Track(t) => Some(cue::cue(t, &self.cue, &self.noise, self.interval_s)),
+                _ => None,
+            };
+            out.push(ev);
+            out.extend(c.map(|c| Event::Cue(Box::new(c))));
         }
+        out
     }
 
     fn sensor_pose(&self, node: &str, detector: &str) -> Option<SensorPose> {
@@ -118,41 +147,35 @@ impl Translator {
         self.poses.get(&(node.to_string(), detector.to_string())).cloned()
     }
 
-    fn candidate(&mut self, node: &str, recv: DateTime<Utc>, c: Candidate) -> Option<Track> {
+    fn bearing(&self, node: &str, recv: DateTime<Utc>, c: Candidate) -> Option<Bearing> {
         let Some(sensor) = self.sensor_pose(node, &c.detector_identifier) else {
             warn!(%node, detector = %c.detector_identifier, "no sensor position yet; dropping candidate update");
             return None;
         };
-        // Live nodes send "SqTimestamp:2026-11-25T13:44:23.509809000Z".
+        // Live nodes send "SqTimestamp:2026-11-25T13:44:23.509809000Z"; some
+        // send no zone (taken as UTC, as DiscoToCam does).
         let ts = c.time_stamp.strip_prefix("SqTimestamp:").unwrap_or(&c.time_stamp);
-        let time = DateTime::parse_from_rfc3339(ts).map(|t| t.with_timezone(&Utc)).unwrap_or(recv);
-        let range_m = self.assumed_range_m;
-        let (lat, lon, hae) =
-            geo::project(sensor.lat, sensor.lon, sensor.hae, c.absolute_azimuth, c.absolute_elevation, range_m);
-        // Range error is along the ray; its vertical share scales with sin(el).
-        let le_m = (self.ce_m * c.absolute_elevation.to_radians().sin().abs()).max(10.0);
-
-        self.active.insert((node.to_string(), c.candidate_identifier.clone()), c.detector_identifier.clone());
-        Some(Track {
-            uid: uid(node, &c.candidate_identifier),
+        let time = DateTime::parse_from_rfc3339(ts)
+            .map(|t| t.with_timezone(&Utc))
+            .or_else(|_| NaiveDateTime::parse_from_str(ts, "%Y-%m-%dT%H:%M:%S%.f").map(|t| t.and_utc()));
+        let Ok(time) = time else {
+            // Fusion pairs and filters on node time; arrival time would mix clocks.
+            warn!(%node, timestamp = %c.time_stamp, "unparseable candidate timestamp; dropping update");
+            return None;
+        };
+        Some(Bearing {
             node: node.to_string(),
             detector: c.detector_identifier,
             candidate: c.candidate_identifier,
             time,
-            abs_azimuth_deg: c.absolute_azimuth,
-            abs_elevation_deg: c.absolute_elevation,
-            rel_azimuth_deg: c.relative_azimuth,
-            rel_elevation_deg: c.relative_elevation,
+            recv,
+            sensor: (sensor.lat, sensor.lon, sensor.hae),
+            az_deg: c.absolute_azimuth,
+            el_deg: c.absolute_elevation,
+            rel_az_deg: c.relative_azimuth,
+            rel_el_deg: c.relative_elevation,
             confidence: c.confidence,
             threshold: c.threshold,
-            sensor,
-            lat,
-            lon,
-            hae,
-            range_m,
-            range_source: "assumed",
-            ce_m: self.ce_m,
-            le_m,
         })
     }
 }
