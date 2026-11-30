@@ -8,3 +8,8 @@ nodes.json.tmp
 .DS_Store
 dashboard/overlays.json
 /captures
+# MEDUSA SDK: keep its own docs and sources, not the bundled Windows binaries
+# and public third-party libraries.
+/integrations_docs/MADUSA_v1.0.0 2/sdk/cpp/LibraryOnly/third_party/
+/integrations_docs/MADUSA_v1.0.0 2/sdk/cpp/ShowcaseApplication/*.exe
+/integrations_docs/MADUSA_v1.0.0 2/sdk/cpp/ShowcaseApplication/*.dll
