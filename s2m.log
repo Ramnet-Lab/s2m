@@ -1,0 +1,7 @@
+[2m2026-11-25T22:58:12.341250Z[0m [32m INFO[0m [2ms2m::registry[0m[2m:[0m registered [3mnode[0m[2m=[0mAS6-sensor [3murl[0m[2m=[0mws://10.2.60.226:8888/api/v2
+[2m2026-11-25T22:58:12.341390Z[0m [32m INFO[0m [2ms2m::registry[0m[2m:[0m registered [3mnode[0m[2m=[0mAS8-sensor [3murl[0m[2m=[0mws://10.2.60.228:8888/api/v2
+[2m2026-11-25T22:58:12.341697Z[0m [32m INFO[0m [2ms2m::api[0m[2m:[0m API listening on http://127.0.0.1:8767
+[2m2026-11-25T22:58:12.345807Z[0m [32m INFO[0m [2ms2m::ingest[0m[2m:[0m connected [3mnode[0m[2m=[0mAS8-sensor [3murl[0m[2m=[0mws://10.2.60.228:8888/api/v2
+[2m2026-11-25T22:58:12.409271Z[0m [32m INFO[0m [2ms2m::ingest[0m[2m:[0m connected [3mnode[0m[2m=[0mAS6-sensor [3murl[0m[2m=[0mws://10.2.60.226:8888/api/v2
+[2m2026-11-25T22:58:12.411287Z[0m [32m INFO[0m [2ms2m::ingest[0m[2m:[0m subscribing [3mnode[0m[2m=[0mAS8-sensor [3mdetector[0m[2m=[0mf95199f0
+[2m2026-11-25T22:58:12.544734Z[0m [32m INFO[0m [2ms2m::ingest[0m[2m:[0m subscribing [3mnode[0m[2m=[0mAS6-sensor [3mdetector[0m[2m=[0m18e7478e
