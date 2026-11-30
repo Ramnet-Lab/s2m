@@ -65,6 +65,8 @@ SENSOR_STALE = 150
 # and persist it. Re-sampled only on startup and when the user clicks Refresh.
 GPS_SAMPLES = 10
 SENSOR_GPS_FILE = os.environ.get("SENSOR_GPS_FILE", os.path.join(HERE, "sensor_gps.json"))
+# Static map annotations (search areas, estimates). Local only, never sent to TAK.
+OVERLAYS_FILE = os.environ.get("OVERLAYS_FILE", os.path.join(HERE, "overlays.json"))
 
 # CoT ingest: listen to the TAK SA multicast and plot live tracks on the map.
 COT_LISTEN = os.environ.get("COT_LISTEN", "1") != "0"
@@ -589,6 +591,15 @@ def tracks_snapshot(now):
     return out
 
 
+def overlays_snapshot():
+    try:
+        with open(OVERLAYS_FILE) as f:
+            data = json.load(f)
+        return data if isinstance(data, list) else []
+    except (OSError, ValueError):
+        return []
+
+
 def s2m_path(path):
     """Map /api/s2m/... to the s2m API path, or None if not an s2m route."""
     if path == "/api/s2m/nodes":
@@ -660,6 +671,8 @@ class Handler(SimpleHTTPRequestHandler):
             self.send_json(200, snapshot())
         elif path == "/api/tracks":
             self.send_json(200, tracks_snapshot(time.time()))
+        elif path == "/api/overlays":
+            self.send_json(200, overlays_snapshot())
         elif path in ("/", "/index.html"):
             self.path = "/index.html"
             super().do_GET()

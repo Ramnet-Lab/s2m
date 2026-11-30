@@ -10,9 +10,11 @@
     "group": "Radios"
   },
   {
-    "name": "AS16 (Water Tower)",
+    "name": "AS16 relay",
     "ip": "10.2.60.214",
-    "group": "Radios"
+    "group": "Radios",
+    "lat": null,
+    "lon": null
   },
   {
     "name": "Centerfield on bat",

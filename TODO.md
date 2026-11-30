@@ -83,3 +83,20 @@ Translate the SquareHead array server WebSocket JSON API (`integrations_docs/arr
 - [~] Bearings from different nodes are paired by detection timestamp, so node clocks must agree. Sound delay is now compensated in the filter; check it on real multi-node data.
 - [x] Error estimate from geometry (weighted least-squares covariance, then the filter's).
 - [ ] Single-node range cut-off could use DetectorRangeEstimate once its meaning is known.
+
+## Acoustic estimate as CoT for TAK (added 2026-11-25)
+- [ ] See what the AS11/AS12 combined estimate looks like in TAK (WinTAK on 10.2.60.175) as CoT output. Currently only on the Pi dashboard map (`dashboard/overlays.json`), not sent to TAK yet.
+  - Estimate: 25.4840115, -80.4065478, 203 m HAE (116-297), RMS radius 211 m, all-points radius 267 m. From 4 tracks, 25 Nov 19:31:15-19:31:56 EST (`captures/2026-11-25_1930_tak-multicast.pcap`).
+  - Send as: a point (`a-u-A-M-F-Q`, label with altitude) plus a circle shape (`u-d-c-c` with `<shape><ellipse major minor angle>`) for each radius; check how WinTAK draws `ce`/`le` vs the drawn circle.
+  - Test first to one client (send_cot.py `--tcp 10.2.60.175:4242`) before the multicast group; send a delete after.
+- [ ] Later: have s2m output this automatically (midpoint + radius per detection window) when the bearings from 2+ arrays don't cross into a fix.
+
+## Goal: 3D search volume that cues a camera (added 2026-11-25)
+End state: detections from the arrays become a 3D search volume, and a camera is told where to point (pan/tilt/zoom) and how to sweep it until it sees the target.
+Builds on `src/cue.rs`, which already does a 1-node search cone and a 2+-node fix.
+- [ ] Fallback volume when bearings don't cross (as seen with AS11/AS12 on 25 Nov): combine the cones from all arrays hearing something in the same time window into one volume (centre lat/lon/hae, horizontal radius, altitude band), like the dashboard overlay estimate but in 3D.
+- [ ] Better altitude: altitude band from each array's elevation angle times a range span (min..max range), not the arrays' fixed 360 m guess. Use DetectorRangeEstimate if it turns out to give range.
+- [ ] Calibrate array headings first: fly a GPS-logged drone past the arrays and measure each one's azimuth/elevation offset. Without this, cross-array volumes stay large.
+- [ ] Camera cue: for a camera at a surveyed position, turn the volume into pan/tilt angles and a zoom (field of view that covers the radius at that distance), plus a sweep order (nearest/most likely first) for a cone or a large volume.
+- [ ] Find out which cameras and how they are steered: CFAM through MEDUSA (CFAM Vision on 10.2.60.69:12100 serves streams), ONVIF PTZ directly, or a MEDUSA cue input. Need each camera's position, mount heading and control API.
+- [ ] Output the volume as CoT for TAK too (see section above) so operators see where the camera is being sent.

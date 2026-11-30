@@ -6,3 +6,5 @@ nodes.json
 nodes.json.tmp
 /logs
 .DS_Store
+dashboard/overlays.json
+/captures
