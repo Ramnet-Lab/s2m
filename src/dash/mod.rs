@@ -8,6 +8,7 @@
 
 pub mod devices;
 pub mod http;
+pub mod pollers;
 pub mod store;
 
 use crate::config::DashCfg;
@@ -21,6 +22,7 @@ pub struct Dash {
     pub cfg: DashCfg,
     pub dir: PathBuf,
     pub devices: Arc<devices::Devices>,
+    pub pollers: Arc<pollers::Pollers>,
 }
 
 impl Dash {
@@ -32,8 +34,20 @@ impl Dash {
 /// Start the dashboard: device pings and the web server.
 pub async fn spawn(cfg: DashCfg, dir: PathBuf) -> Result<Arc<Dash>> {
     let devices = devices::Devices::load(&dir.join("devices.json"))?;
-    let dash = Arc::new(Dash { cfg, dir, devices });
+    let pollers = pollers::Pollers::new(dir.join("sensor_gps.json"));
+    let dash = Arc::new(Dash { cfg, dir, devices, pollers });
     dash.devices.start_pinging().await;
+    if dash.cfg.pollers {
+        let c = &dash.cfg;
+        tokio::spawn(pollers::power_loop(dash.pollers.clone(), dash.devices.clone(), c.power_gateways.clone(), c.radio_user.clone(), c.radio_password.clone()));
+        tokio::spawn(pollers::sensor_loop(dash.pollers.clone(), dash.devices.clone(), c.sensor_api_port));
+        // One GPS sample at startup so the map isn't empty; after that only on Refresh.
+        let d = dash.clone();
+        if dash.cfg.sample_gps_at_start { tokio::spawn(async move {
+            let r = pollers::refresh_sensor_gps(&d.pollers, &d.devices, d.cfg.sensor_api_port).await;
+            info!(result = %r, "dashboard: sensor GPS sampled");
+        }); }
+    }
     let d = dash.clone();
     let bind = format!("{}:{}", dash.cfg.bind, dash.cfg.port);
     let listener = tokio::net::TcpListener::bind(&bind).await?;

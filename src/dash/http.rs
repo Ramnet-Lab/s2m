@@ -30,6 +30,7 @@ pub fn router(dash: Arc<Dash>) -> Router {
         .route("/api/3d-config", get(view3d))
         .route("/api/poi", get(poi_list).post(poi_add).delete(poi_del))
         .route("/api/devices", axum::routing::post(device_upsert).delete(device_del))
+        .route("/api/sample-gps", axum::routing::post(sample_gps))
         .nest_service(
             "/vendor",
             tower::ServiceBuilder::new()
@@ -89,8 +90,13 @@ async fn terrain(State(d): S, axum::extract::Path(name): axum::extract::Path<Str
 }
 
 async fn status(State(d): S) -> Response {
-    let gps: Map<String, Value> = store::load(&d.path("sensor_gps.json"));
-    json_resp(StatusCode::OK, Value::Array(d.devices.snapshot(&gps)))
+    json_resp(StatusCode::OK, Value::Array(d.devices.snapshot(&d.pollers)))
+}
+
+/// Re-sample every array's GPS and lock it (the map's Refresh sensor GPS).
+async fn sample_gps(State(d): S) -> Response {
+    let r = super::pollers::refresh_sensor_gps(&d.pollers, &d.devices, d.cfg.sensor_api_port).await;
+    json_resp(StatusCode::OK, r)
 }
 
 async fn overlays(State(d): S) -> Response {

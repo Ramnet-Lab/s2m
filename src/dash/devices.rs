@@ -5,8 +5,7 @@
 //!   green  = steady, no recent packet loss
 //!   yellow = up, but packets dropped in the recent window
 //!   red    = no reply for more than OFFLINE_AFTER
-//! Locations: a locked sensor GPS (sensor_gps.json) or a manual coordinate;
-//! live radio GPS, radio power and sensor status come with the pollers.
+//! Power, location and sensor status come from the pollers (pollers.rs).
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -114,7 +113,7 @@ impl Devices {
     }
 
     /// The device list with live status, as /api/status sends it.
-    pub fn snapshot(&self, sensor_gps: &Map<String, Value>) -> Vec<Value> {
+    pub fn snapshot(&self, p: &super::pollers::Pollers) -> Vec<Value> {
         let now = now_s();
         let list = self.list();
         let st = self.state.lock().expect("ping state");
@@ -145,9 +144,9 @@ impl Devices {
                 o.insert("loss_pct".into(), json!(loss));
                 o.insert("latency_ms".into(), json!(latency));
                 o.insert("last_ok_ago".into(), json!(ago));
-                o.insert("power".into(), Value::Null);
-                o.insert("location".into(), location(d, sensor_gps));
-                o.insert("sensor".into(), Value::Null);
+                o.insert("power".into(), p.power_for(&d.ip, now));
+                o.insert("location".into(), p.location_for(d, now));
+                o.insert("sensor".into(), p.sensor_for(&d.ip, now));
                 v
             })
             .collect()
@@ -191,19 +190,6 @@ impl Devices {
         list.retain(|d| d.ip != ip);
         self.state.lock().expect("ping state").remove(ip);
         super::store::save(&self.file, &*list)
-    }
-}
-
-/// Locked sensor GPS, then a manual coordinate.
-fn location(d: &Device, sensor_gps: &Map<String, Value>) -> Value {
-    if let Some(g) = sensor_gps.get(&d.ip)
-        && let (Some(lat), Some(lon)) = (g.get("lat").and_then(Value::as_f64), g.get("lon").and_then(Value::as_f64))
-    {
-        return json!({"lat": lat, "lon": lon, "source": "sensor"});
-    }
-    match (d.lat, d.lon) {
-        (Some(lat), Some(lon)) => json!({"lat": lat, "lon": lon, "source": "manual"}),
-        _ => Value::Null,
     }
 }
 

@@ -207,11 +207,35 @@ pub struct DashCfg {
     /// Pages, vendor libraries, terrain and the JSON stores (devices.json,
     /// poi.json, ...). Relative paths are taken from the config file's directory.
     pub dir: PathBuf,
+    /// Poll radio power/GPS and array status, and sample array GPS at start.
+    pub pollers: bool,
+    /// Wave Relay radios asked for power and GPS first (then the "Radios" group).
+    pub power_gateways: Vec<String>,
+    /// Radio web login for the read-only status request (env RADIO_USER /
+    /// RADIO_PASSWORD override; the radios' factory defaults otherwise).
+    pub radio_user: String,
+    pub radio_password: String,
+    /// The arrays' API port, for status and GPS.
+    pub sensor_api_port: u16,
+    /// Sample every array's GPS once at startup (else only on Refresh).
+    pub sample_gps_at_start: bool,
 }
 
 impl Default for DashCfg {
     fn default() -> Self {
-        Self { enabled: false, bind: "0.0.0.0".into(), port: 8766, dir: "dashboard".into() }
+        let env = |k: &str, d: &str| std::env::var(k).ok().filter(|v| !v.is_empty()).unwrap_or_else(|| d.to_string());
+        Self {
+            enabled: false,
+            bind: "0.0.0.0".into(),
+            port: 8766,
+            dir: "dashboard".into(),
+            pollers: true,
+            power_gateways: env("POWER_GATEWAYS", "10.2.60.215").split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
+            radio_user: env("RADIO_USER", "factory"),
+            radio_password: env("RADIO_PASSWORD", "password"),
+            sensor_api_port: 8888,
+            sample_gps_at_start: true,
+        }
     }
 }
 
