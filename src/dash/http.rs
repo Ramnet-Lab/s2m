@@ -38,6 +38,8 @@ pub fn router(dash: Arc<Dash>) -> Router {
         .route("/api/events", get(events))
         .route("/api/events/{id}", get(event))
         .route("/api/lobs/clear", axum::routing::post(lobs_clear))
+        .route("/api/sim", get(sim_status).post(sim_start))
+        .route("/api/sim/stop", axum::routing::post(sim_stop))
         .nest_service(
             "/vendor",
             tower::ServiceBuilder::new()
@@ -265,4 +267,33 @@ async fn event(State(d): S, axum::extract::Path(id): axum::extract::Path<String>
 async fn lobs_clear(State(d): S) -> Response {
     let n = d.lobs.lock().expect("lobs").clear_all();
     json_resp(StatusCode::OK, json!({ "ok": true, "deleting": n }))
+}
+
+async fn sim_status(State(d): S) -> Response {
+    json_resp(StatusCode::OK, d.sim.status())
+}
+
+/// Start a swarm of {"drones": n} simulated drones.
+async fn sim_start(State(d): S, body: axum::body::Bytes) -> Response {
+    let v: Value = if body.is_empty() { json!({}) } else { serde_json::from_slice(&body).unwrap_or(Value::Null) };
+    let n = match v.get("drones") {
+        None => 10,
+        Some(x) => x.as_u64().or_else(|| x.as_str().and_then(|s| s.trim().parse().ok())).map(|n| n as usize).unwrap_or(0),
+    };
+    if !(1..=super::sim::MAX_DRONES).contains(&n) {
+        return err(StatusCode::BAD_REQUEST, &format!("drones must be 1 to {}", super::sim::MAX_DRONES));
+    }
+    let gps = d.pollers.sensor_gps.lock().expect("sensor gps").clone();
+    let arrays = super::sim::base_arrays(&d.devices.list(), &gps, &d.ground);
+    let started = super::sim::start(&d.sim, d.sim_tx.clone(), arrays, d.ground.clone(), n);
+    let mut s = d.sim.status();
+    s["started_now"] = json!(started);
+    json_resp(if started { StatusCode::OK } else { StatusCode::CONFLICT }, s)
+}
+
+async fn sim_stop(State(d): S) -> Response {
+    let stopping = d.sim.stop();
+    let mut s = d.sim.status();
+    s["stopping"] = json!(stopping);
+    json_resp(if stopping { StatusCode::OK } else { StatusCode::CONFLICT }, s)
 }

@@ -70,6 +70,9 @@ async fn main() -> Result<()> {
     };
 
     let (tx, mut rx) = mpsc::channel::<Frame>(1024);
+    // The dashboard's simulator feeds SIM arrays in here. Only taken with the
+    // dashboard on: a replay ends when every sender is gone.
+    let sim_tx = cfg.dashboard.enabled.then(|| tx.clone());
     let reg = match &args.replay {
         Some(path) => {
             // Replay: registry is listed but not connected, so give it its own
@@ -129,7 +132,7 @@ async fn main() -> Result<()> {
                 true => cfg.dashboard.dir.clone(),
                 false => args.config.parent().unwrap_or(std::path::Path::new(".")).join(&cfg.dashboard.dir),
             };
-            Some(dash::spawn(cfg.dashboard.clone(), dir, api::routes(reg.clone(), frames_tx.clone(), cues.clone()), cues.clone(), dash_ground.clone()).await?)
+            Some(dash::spawn(cfg.dashboard.clone(), dir, api::routes(reg.clone(), frames_tx.clone(), cues.clone()), cues.clone(), dash_ground.clone(), sim_tx.clone().expect("taken when enabled")).await?)
         }
         false => None,
     };

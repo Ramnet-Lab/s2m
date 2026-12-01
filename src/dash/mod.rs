@@ -47,6 +47,8 @@ pub struct Dash {
     pub recorder: recorder::Recorder,
     pub triage_latest: Mutex<Value>,
     pub lobs: Mutex<lobs::LobSender>,
+    /// Into s2m's ingest, for the simulator's SIM arrays.
+    pub sim_tx: tokio::sync::mpsc::Sender<crate::ingest::Frame>,
     camera_cache: Mutex<(f64, Option<triage::Camera>)>,
 }
 
@@ -163,7 +165,7 @@ async fn recorder_loop(d: Arc<Dash>) {
 
 /// Start the dashboard. `s2m_api`: s2m's own API routes, served under
 /// /api/s2m; `cues`: s2m's live cues; `ground`: s2m's terrain.
-pub async fn spawn(cfg: DashCfg, dir: PathBuf, s2m_api: axum::Router, cues: Cues, ground: Ground) -> Result<Arc<Dash>> {
+pub async fn spawn(cfg: DashCfg, dir: PathBuf, s2m_api: axum::Router, cues: Cues, ground: Ground, sim_tx: tokio::sync::mpsc::Sender<crate::ingest::Frame>) -> Result<Arc<Dash>> {
     let devices = devices::Devices::load(&dir.join("devices.json"))?;
     let pollers = pollers::Pollers::new(dir.join("sensor_gps.json"));
     let cot = cot_in::CotIn::new(cfg.cot_stale_s);
@@ -192,7 +194,7 @@ pub async fn spawn(cfg: DashCfg, dir: PathBuf, s2m_api: axum::Router, cues: Cues
         )
     };
     let dash = Arc::new(Dash {
-        cfg, dir, devices, pollers, cot, outputs, cues, ground, sim, simcam, recorder, lobs,
+        cfg, dir, devices, pollers, cot, outputs, cues, ground, sim, simcam, recorder, lobs, sim_tx,
         triage_latest: Mutex::new(json!({"target": null, "camera": null, "reason": "not started"})),
         camera_cache: Mutex::new((0.0, None)),
     });
