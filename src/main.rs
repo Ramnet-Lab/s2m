@@ -54,6 +54,7 @@ async fn main() -> Result<()> {
     // The range-model stream is heavy; only ask the arrays for it when used.
     cfg.sensors.range_estimate = cfg.range.use_estimate;
 
+    let cot_fmt = cfg.cot.clone();
     let cot = match cfg.cot.take() {
         Some(c) => Some(output::CotOut::new(c).await?),
         None => None,
@@ -113,18 +114,25 @@ async fn main() -> Result<()> {
     };
     let ground = terrain::Ground::new(terrain, cfg.cue.floor_m);
     let mut translator = translate::Translator::new(&cfg, reg.clone(), ground);
-    // The dashboard (replacing dashboard/monitor.py), when enabled.
-    if cfg.dashboard.enabled {
-        let dir = match cfg.dashboard.dir.is_absolute() {
-            true => cfg.dashboard.dir.clone(),
-            false => args.config.parent().unwrap_or(std::path::Path::new(".")).join(&cfg.dashboard.dir),
-        };
-        dash::spawn(cfg.dashboard.clone(), dir).await?;
-    }
+
 
     // Raw frames fan out to dashboard stream viewers.
     let (frames_tx, _) = broadcast::channel::<Arc<Frame>>(1024);
     let cues = api::Cues::default();
+    // The dashboard (replacing dashboard/monitor.py), when enabled: it serves
+    // s2m's API under /api/s2m, and s2m's track CoT goes straight to its
+    // "All detections" outputs.
+    let dashboard = match cfg.dashboard.enabled {
+        true => {
+            let dir = match cfg.dashboard.dir.is_absolute() {
+                true => cfg.dashboard.dir.clone(),
+                false => args.config.parent().unwrap_or(std::path::Path::new(".")).join(&cfg.dashboard.dir),
+            };
+            Some(dash::spawn(cfg.dashboard.clone(), dir, api::routes(reg.clone(), frames_tx.clone(), cues.clone())).await?)
+        }
+        false => None,
+    };
+    let detections_fmt = detections_cot_cfg(cot_fmt);
     {
         let (bind, reg, frames_tx, cues) = (cfg.api.bind.clone(), reg.clone(), frames_tx.clone(), cues.clone());
         tokio::spawn(async move {
@@ -164,6 +172,17 @@ async fn main() -> Result<()> {
             if let Some(c) = &cot {
                 c.send(&ev).await;
             }
+            if let Some(d) = &dashboard {
+                let now = chrono::Utc::now();
+                let xml = match &ev {
+                    translate::Event::Track(t) => Some(cot::track_event(t, &detections_fmt, now)),
+                    translate::Event::Drop { uid } => Some(cot::delete_event(uid, now)),
+                    translate::Event::Cue(_) => None,
+                };
+                if let Some(x) = xml {
+                    d.outputs.send("detections", x.as_bytes());
+                }
+            }
             if let Some(r) = &rest {
                 r.send(&ev);
             }
@@ -173,4 +192,10 @@ async fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// How the dashboard's "All detections" CoT looks: [cot]'s type, how and stale
+/// time if set, else the defaults.
+fn detections_cot_cfg(c: Option<config::CotCfg>) -> config::CotCfg {
+    c.unwrap_or_else(|| toml::from_str("addr = \"\"").expect("default [cot]"))
 }

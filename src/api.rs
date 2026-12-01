@@ -40,17 +40,23 @@ struct AppState {
     cues: Cues,
 }
 
+/// The API's routes without the /api prefix, so the dashboard can mount them
+/// too (under /api/s2m).
+pub fn routes(reg: Arc<Registry>, frames: broadcast::Sender<Arc<Frame>>, cues: Cues) -> Router {
+    Router::new()
+        .route("/cues", get(list_cues))
+        .route("/nodes", get(list))
+        .route("/nodes/{name}/stream", get(stream))
+        .with_state(AppState { reg, frames, cues })
+}
+
 pub async fn serve(
     bind: String,
     reg: Arc<Registry>,
     frames: broadcast::Sender<Arc<Frame>>,
     cues: Cues,
 ) -> anyhow::Result<()> {
-    let app = Router::new()
-        .route("/api/cues", get(list_cues))
-        .route("/api/nodes", get(list))
-        .route("/api/nodes/{name}/stream", get(stream))
-        .with_state(AppState { reg, frames, cues });
+    let app = Router::new().nest("/api", routes(reg, frames, cues));
     let listener = tokio::net::TcpListener::bind(&bind).await?;
     tracing::info!("API listening on http://{bind}");
     axum::serve(listener, app).await?;

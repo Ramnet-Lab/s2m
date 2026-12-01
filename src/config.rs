@@ -325,7 +325,7 @@ impl Default for FuseCfg {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct CotCfg {
     /// Destination, e.g. 239.2.3.1:6969 (multicast) or a unicast host:port.
     pub addr: String,

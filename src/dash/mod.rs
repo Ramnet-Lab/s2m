@@ -9,6 +9,7 @@
 pub mod cot_in;
 pub mod devices;
 pub mod http;
+pub mod outputs;
 pub mod pollers;
 pub mod store;
 
@@ -25,6 +26,7 @@ pub struct Dash {
     pub devices: Arc<devices::Devices>,
     pub pollers: Arc<pollers::Pollers>,
     pub cot: Arc<cot_in::CotIn>,
+    pub outputs: Arc<outputs::Outputs>,
 }
 
 impl Dash {
@@ -33,12 +35,31 @@ impl Dash {
     }
 }
 
-/// Start the dashboard: device pings and the web server.
-pub async fn spawn(cfg: DashCfg, dir: PathBuf) -> Result<Arc<Dash>> {
+/// First run: outputs from the camera's old `cot` setting, plus the TAK SA multicast.
+fn seed_outputs(dir: &std::path::Path) -> Vec<serde_json::Value> {
+    let s: serde_json::Map<String, serde_json::Value> = store::load(&dir.join("settings.local.json"));
+    let mut seed = vec![];
+    if let Some(cot) = s.get("camera").and_then(|c| c.get("cot")).and_then(|c| c.as_str())
+        && let Some((scheme, rest)) = cot.split_once("://")
+        && let Some((host, port)) = rest.trim_end_matches('/').rsplit_once(':')
+    {
+        let name = if host == "127.0.0.1" { "Sim camera" } else { "Camera" };
+        let transport = if scheme == "tcp" { "tcp" } else { "udp" };
+        seed.push(serde_json::json!({"name": name, "content": "camera", "transport": transport, "mode": "unicast", "host": host, "port": port}));
+    }
+    seed.push(serde_json::json!({"name": "TAK SA multicast", "content": "detections", "transport": "udp", "mode": "multicast",
+                                 "host": "239.2.3.1", "port": 6969, "ttl": 1}));
+    seed
+}
+
+/// Start the dashboard: device pings, pollers, CoT ingest, outputs and the
+/// web server. `s2m_api`: s2m's own API routes, served under /api/s2m.
+pub async fn spawn(cfg: DashCfg, dir: PathBuf, s2m_api: axum::Router) -> Result<Arc<Dash>> {
     let devices = devices::Devices::load(&dir.join("devices.json"))?;
     let pollers = pollers::Pollers::new(dir.join("sensor_gps.json"));
     let cot = cot_in::CotIn::new(cfg.cot_stale_s);
-    let dash = Arc::new(Dash { cfg, dir, devices, pollers, cot });
+    let outputs = outputs::Outputs::load(dir.join("outputs.json"), seed_outputs(&dir));
+    let dash = Arc::new(Dash { cfg, dir, devices, pollers, cot, outputs });
     if dash.cfg.cot_listen {
         let iface = dash.cfg.cot_iface.parse().unwrap_or(std::net::Ipv4Addr::UNSPECIFIED);
         tokio::spawn(cot_in::listen(dash.cot.clone(), dash.cfg.cot_group, dash.cfg.cot_port, iface));
@@ -60,7 +81,7 @@ pub async fn spawn(cfg: DashCfg, dir: PathBuf) -> Result<Arc<Dash>> {
     let listener = tokio::net::TcpListener::bind(&bind).await?;
     info!(%bind, dir = %dash.dir.display(), "dashboard listening");
     tokio::spawn(async move {
-        if let Err(e) = axum::serve(listener, http::router(d)).await {
+        if let Err(e) = axum::serve(listener, http::router(d).nest("/api/s2m", s2m_api)).await {
             tracing::error!("dashboard: {e:#}");
         }
     });

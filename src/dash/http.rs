@@ -32,6 +32,7 @@ pub fn router(dash: Arc<Dash>) -> Router {
         .route("/api/poi", get(poi_list).post(poi_add).delete(poi_del))
         .route("/api/devices", axum::routing::post(device_upsert).delete(device_del))
         .route("/api/sample-gps", axum::routing::post(sample_gps))
+        .route("/api/outputs", get(outputs_list).post(output_upsert).delete(output_del))
         .nest_service(
             "/vendor",
             tower::ServiceBuilder::new()
@@ -210,6 +211,28 @@ async fn device_upsert(State(d): S, body: axum::body::Bytes) -> Response {
 async fn device_del(State(d): S, Query(q): Query<HashMap<String, String>>) -> Response {
     let ip = q.get("ip").cloned().unwrap_or_default();
     match d.devices.remove(&ip) {
+        Ok(()) => json_resp(StatusCode::OK, json!({ "ok": true })),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    }
+}
+
+async fn outputs_list(State(d): S) -> Response {
+    json_resp(StatusCode::OK, d.outputs.snapshot())
+}
+
+async fn output_upsert(State(d): S, body: axum::body::Bytes) -> Response {
+    let Ok(v) = serde_json::from_slice::<Value>(&body) else { return err(StatusCode::BAD_REQUEST, "bad request") };
+    if !v.is_object() {
+        return err(StatusCode::BAD_REQUEST, "bad request");
+    }
+    match d.outputs.upsert(&v) {
+        Ok(c) => json_resp(StatusCode::OK, serde_json::to_value(c).unwrap_or_default()),
+        Err(e) => err(StatusCode::BAD_REQUEST, &e),
+    }
+}
+
+async fn output_del(State(d): S, Query(q): Query<IdQ>) -> Response {
+    match d.outputs.remove(&q.id) {
         Ok(()) => json_resp(StatusCode::OK, json!({ "ok": true })),
         Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     }
