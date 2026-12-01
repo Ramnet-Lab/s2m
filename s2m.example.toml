@@ -49,17 +49,30 @@ azimuth_sigma = [[0.0, 2.0], [30.0, 2.3], [45.0, 2.8], [60.0, 4.0], [70.0, 5.8],
 elevation_sigma = [[0.0, 15.2], [5.0, 11.0], [10.0, 8.2], [15.0, 6.4], [20.0, 5.2], [30.0, 3.8], [45.0, 2.8], [60.0, 2.3], [90.0, 2.0]]
 
 # Search volume, camera-agnostic: cameras behind MEDUSA turn cues into their
-# own pan/tilt. A single-node track's cue is a box around the bearing,
-# +- sigma_multiplier sigma, from min_range_m out to max_range_m, cut short
-# where the bearing reaches ceiling_m above the sensor or floor_m below it
-# (the ground). The same limits bound where a fused position may be.
+# own pan/tilt. A single-node track's cue is a cone round the bearing,
+# +- sigma_multiplier sigma in azimuth and elevation, from min_range_m out to
+# max_range_m (not cut short at the ceiling or ground: near the horizon the
+# elevation error is too large to say where the bearing meets them). The box
+# heights it reports are clipped to ceiling_m above the sensor and to the
+# ground (the [terrain] grid; without it, floor_m below the sensor). These
+# limits also bound where a fused position may be.
+# band_agl_m: where a single-node target is taken to be, metres above the
+# ground under the bearing. The track's point goes halfway up the band, and the
+# cue carries the stretch of bearing inside it (ray.band) for cameras to frame.
+# Leave it out for the fixed [range] range.
 # Cues go to [rest] as {"type":"cue",...}, to --print, and to GET /api/cues.
 [cue]
 sigma_multiplier = 2.0
 min_range_m = 20.0
-max_range_m = 1000.0
+max_range_m = 400.0             # the arrays' maximum detection distance (SquareHead, 2026-11-30)
 ceiling_m = 400.0
 floor_m = 5.0
+band_agl_m = [20.0, 155.0]
+
+# Ground heights: the dashboard's bare-earth grid (tools/build_terrain.py).
+# Each node's height above ground is its GPS height minus the ground here.
+[terrain]
+file = "dashboard/terrain/site.json"
 
 # Multi-node correlation and fusion. Every target is one track with one uid.
 # Two nodes' candidates fuse only when each is the other's only plausible
@@ -82,9 +95,11 @@ interval_s = 0.5        # at most one output per track per this many seconds
 # environment = 1             # TrackIdentity codes, confirm with MEDUSA
 # identity = 1
 
-# CoT over UDP. Multicast address or unicast host:port.
+# CoT over UDP. Multicast address or unicast host:port. With the dashboard,
+# send to its local relay (127.0.0.1:6971) and choose the destinations on its
+# S2M tab (Outputs); or point it straight at e.g. 239.2.3.1:6969.
 [cot]
-addr = "239.2.3.1:6969"
+addr = "127.0.0.1:6971"
 event_type = "a-u-A-M-F-Q"
 how = "m-r"
 stale_s = 10

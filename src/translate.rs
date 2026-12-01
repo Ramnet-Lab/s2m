@@ -10,7 +10,8 @@ use chrono::{DateTime, NaiveDateTime, Utc};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::sync::Arc;
-use tracing::warn;
+use crate::terrain::Ground;
+use tracing::{info, warn};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SensorPose {
@@ -40,8 +41,9 @@ pub struct Track {
     pub course_deg: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub speed_mps: Option<f64>,
-    /// "estimate" (the array's range model), "assumed" (configured range),
-    /// "last_fix" (range from the last fused estimate) or "triangulated".
+    /// "band" (halfway up the `[cue] band_agl_m` altitude band), "estimate"
+    /// (the array's range model), "assumed" (configured range), "last_fix"
+    /// (range from the last fused estimate) or "triangulated".
     pub range_source: &'static str,
     /// Single tracks with a range estimate: where the array's detection
     /// probability reaches `[range] max_p`; the search box ends here.
@@ -84,6 +86,9 @@ pub enum Event {
 pub struct Translator {
     reg: Arc<Registry>,
     poses: HashMap<(String, String), SensorPose>,
+    ground: Ground,
+    /// Last logged height above ground per node, to log changes only.
+    agl_logged: HashMap<String, f64>,
     fuser: Fuser,
     cue: CueCfg,
     noise: BearingCfg,
@@ -95,11 +100,13 @@ pub fn uid(node: &str, candidate: &str) -> String {
 }
 
 impl Translator {
-    pub fn new(cfg: &Config, reg: Arc<Registry>) -> Self {
+    pub fn new(cfg: &Config, reg: Arc<Registry>, ground: Ground) -> Self {
         Self {
             reg,
             poses: HashMap::new(),
-            fuser: Fuser::new(cfg.fuse.clone(), cfg.bearing.clone(), cfg.cue.clone(), &cfg.range),
+            fuser: Fuser::new(cfg.fuse.clone(), cfg.bearing.clone(), cfg.cue.clone(), &cfg.range, ground.clone()),
+            ground,
+            agl_logged: HashMap::new(),
             cue: cfg.cue.clone(),
             noise: cfg.bearing.clone(),
             interval_s: cfg.fuse.interval_s,
@@ -139,7 +146,7 @@ impl Translator {
         let mut out = Vec::with_capacity(events.len() * 2);
         for ev in events {
             let c = match &ev {
-                Event::Track(t) => Some(cue::cue(t, &self.cue, &self.noise, self.interval_s)),
+                Event::Track(t) => Some(cue::cue(t, &self.cue, &self.noise, &self.ground, self.interval_s)),
                 _ => None,
             };
             out.push(ev);
@@ -155,11 +162,28 @@ impl Translator {
         self.poses.get(&(node.to_string(), detector.to_string())).cloned()
     }
 
-    fn bearing(&self, node: &str, recv: DateTime<Utc>, c: Candidate) -> Option<Bearing> {
+    /// Log a node's height above ground (its GPS height minus the terrain
+    /// under it) when first known and when it changes by a metre or more.
+    fn log_agl(&mut self, node: &str, p: &SensorPose) {
+        let Some(g) = self.ground.terrain_at(p.lat, p.lon) else { return };
+        let agl = p.hae - g;
+        if self.agl_logged.get(node).is_some_and(|a| (a - agl).abs() < 1.0) {
+            return;
+        }
+        self.agl_logged.insert(node.to_string(), agl);
+        if agl < -3.0 {
+            warn!(%node, gps_hae = p.hae, ground_hae = g, height_agl = agl, "node GPS height is below the ground; check its position");
+        } else {
+            info!(%node, gps_hae = p.hae, ground_hae = g, height_agl = agl, "node height above ground");
+        }
+    }
+
+    fn bearing(&mut self, node: &str, recv: DateTime<Utc>, c: Candidate) -> Option<Bearing> {
         let Some(sensor) = self.sensor_pose(node, &c.detector_identifier) else {
             warn!(%node, detector = %c.detector_identifier, "no sensor position yet; dropping candidate update");
             return None;
         };
+        self.log_agl(node, &sensor);
         // Live nodes send "SqTimestamp:2026-11-25T13:44:23.509809000Z"; some
         // send no zone (taken as UTC, as DiscoToCam does).
         let ts = c.time_stamp.strip_prefix("SqTimestamp:").unwrap_or(&c.time_stamp);

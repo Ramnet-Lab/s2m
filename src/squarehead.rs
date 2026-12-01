@@ -27,26 +27,30 @@ pub fn init_stream(id: u64, stream: &str, detector: &str, extra: Value) -> Value
     })
 }
 
-/// Streams subscribed per detector.
-pub fn detector_subscriptions(detector: &str, filtered: bool, next_id: &mut impl FnMut() -> u64) -> Vec<Value> {
+/// Streams subscribed per detector. The range model only with `range_estimate`:
+/// it is about 10 full direction grids a second per detector.
+pub fn detector_subscriptions(detector: &str, filtered: bool, range_estimate: bool, next_id: &mut impl FnMut() -> u64) -> Vec<Value> {
     let f = json!({ "filtered": filtered });
-    vec![
+    let mut subs = vec![
         get_detector_position(next_id(), detector),
         init_stream(next_id(), "OnDetectorPosition", detector, json!({})),
         init_stream(next_id(), "OnDetectorOrientation", detector, json!({})),
         init_stream(next_id(), "CandidateAdded", detector, f.clone()),
         init_stream(next_id(), "CandidateUpdated", detector, f.clone()),
         init_stream(next_id(), "CandidateRemoved", detector, f),
+    ];
+    if range_estimate {
         // The array's range model (src/range.rs). Relative directions: the
         // arrays report pan 0, so "absolute" ones are not north-referenced,
         // and candidates carry the same relative angles to look up.
-        init_stream(
+        subs.push(init_stream(
             next_id(),
             "DetectorRangeEstimate",
             detector,
             json!({ "type": "ProbabilitiesToDistances", "directionOptions": "RelativeDirections" }),
-        ),
-    ]
+        ));
+    }
+    subs
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -136,6 +140,20 @@ pub fn parse(v: &Value) -> Inbound {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn range_model_stream_only_when_used() {
+        let streams = |on| {
+            let mut id = 0;
+            detector_subscriptions("d1", true, on, &mut || { id += 1; id })
+                .iter()
+                .filter_map(|c| c.get("stream").and_then(|s| s.as_str()).map(String::from))
+                .collect::<Vec<_>>()
+        };
+        assert!(!streams(false).iter().any(|s| s == "DetectorRangeEstimate"));
+        assert!(streams(false).iter().any(|s| s == "CandidateUpdated"));
+        assert!(streams(true).iter().any(|s| s == "DetectorRangeEstimate"));
+    }
 
     #[test]
     fn parses_candidate_added() {

@@ -158,6 +158,7 @@ pub fn read_devices(path: &Path, cfg: &SensorsCfg) -> Result<Vec<NodeCfg>> {
             url: format!("ws://{host}:{}{}", cfg.port, cfg.path),
             detectors: vec![],
             filtered: cfg.filtered,
+            range_estimate: cfg.range_estimate,
             position: None,
         });
     }

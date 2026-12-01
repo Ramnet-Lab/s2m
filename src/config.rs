@@ -17,6 +17,8 @@ pub struct Config {
     pub cue: CueCfg,
     #[serde(default)]
     pub fuse: FuseCfg,
+    #[serde(default)]
+    pub terrain: TerrainCfg,
     pub cot: Option<CotCfg>,
     pub rest: Option<RestCfg>,
     pub medusa: Option<MedusaCfg>,
@@ -38,6 +40,11 @@ pub struct SensorsCfg {
     pub filtered: bool,
     /// How often to check the file for changes, seconds.
     pub poll_s: f64,
+    /// Subscribe to the arrays' range model (DetectorRangeEstimate). Not read
+    /// from [sensors]: set from `[range] use_estimate`, since the stream is
+    /// heavy (about 10 grids a second per node) and only that uses it.
+    #[serde(skip)]
+    pub range_estimate: bool,
 }
 
 impl Default for SensorsCfg {
@@ -49,6 +56,7 @@ impl Default for SensorsCfg {
             path: "/api/v2".into(),
             filtered: true,
             poll_s: 5.0,
+            range_estimate: false,
         }
     }
 }
@@ -77,6 +85,9 @@ pub struct NodeCfg {
     /// SquareHead `filtered` flag: true = only 'drone' labelled candidates.
     #[serde(default = "yes")]
     pub filtered: bool,
+    /// Subscribe to the array's range model (from `[range] use_estimate`).
+    #[serde(default)]
+    pub range_estimate: bool,
     /// Surveyed sensor position. Overrides what the node reports.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub position: Option<PositionCfg>,
@@ -183,8 +194,25 @@ impl SigmaTable {
     }
 }
 
-/// Search volume. Heights are relative to the detecting sensor. Also bounds
-/// where a fused position may plausibly be.
+/// Ground heights (see src/terrain.rs): the dashboard's bare-earth grid.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct TerrainCfg {
+    /// The grid's JSON header (data in the `.bin.gz` beside it). Relative
+    /// paths are taken from the config file's directory. Missing: ground is
+    /// `[cue] floor_m` below each sensor.
+    pub file: PathBuf,
+}
+
+impl Default for TerrainCfg {
+    fn default() -> Self {
+        Self { file: "dashboard/terrain/site.json".into() }
+    }
+}
+
+/// Search volume. The ceiling is relative to the detecting sensor; the ground
+/// comes from the terrain (or `floor_m` below the sensor). Also bounds where a
+/// fused position may plausibly be.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct CueCfg {
@@ -196,13 +224,18 @@ pub struct CueCfg {
     pub max_range_m: f64,
     /// Highest a target is expected to be, above the sensor.
     pub ceiling_m: f64,
-    /// Ground level below the sensor (array mount height).
+    /// Ground level below the sensor (array mount height) where there is no terrain.
     pub floor_m: f64,
+    /// Altitude band [low, high], metres above the ground below the bearing,
+    /// where a single-node target is taken to be: its point goes halfway up
+    /// the band and the cue carries the stretch of bearing inside it. Unset:
+    /// no band (fixed `[range]` range).
+    pub band_agl_m: Option<[f64; 2]>,
 }
 
 impl Default for CueCfg {
     fn default() -> Self {
-        Self { sigma_multiplier: 2.0, min_range_m: 20.0, max_range_m: 1000.0, ceiling_m: 400.0, floor_m: 5.0 }
+        Self { sigma_multiplier: 2.0, min_range_m: 20.0, max_range_m: 1000.0, ceiling_m: 400.0, floor_m: 5.0, band_agl_m: None }
     }
 }
 

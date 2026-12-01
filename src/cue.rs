@@ -2,17 +2,23 @@
 //!
 //! A single-node track is only a bearing. The target is somewhere in a box
 //! around it: the measured azimuth and elevation +- `sigma_multiplier` sigma
-//! (sigmas from `[bearing]`, which depend on elevation), from a minimum range
-//! out to where the bearing leaves the search volume (max range, altitude
-//! ceiling, or the ground). This is DiscoToCam's search volume. It is sent as
+//! (sigmas from `[bearing]`, which depend on elevation): a cone from the
+//! sensor out to the arrays' maximum range. It is not cut short where the
+//! measured bearing reaches the ceiling or the ground, since the elevation
+//! error near the horizon is too large to say where that is. It is sent as
 //! points along the bearing, each with the box's half width and its bottom
 //! and top there, so a camera anywhere can turn it into its own pan/tilt
 //! search.
+//!
+//! With `[cue] band_agl_m`, a bearing cue also carries the stretch of the
+//! bearing inside the altitude band (heights above the ground below it, from
+//! the terrain): where a camera should look first.
 //!
 //! A fused track is a point; its cue is that point with its errors.
 
 use crate::config::{BearingCfg, CueCfg};
 use crate::geo;
+use crate::terrain::{self, Ground};
 use crate::translate::{self, Track};
 use chrono::{DateTime, Duration, Utc};
 use serde::Serialize;
@@ -42,6 +48,11 @@ pub struct Source {
     pub sensor_lat: f64,
     pub sensor_lon: f64,
     pub sensor_hae: f64,
+    /// Ground under the sensor (terrain) and the sensor's height above it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sensor_ground_hae: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sensor_agl_m: Option<f64>,
     /// True azimuth (clockwise from north) and elevation above horizon.
     pub az_deg: f64,
     pub el_deg: f64,
@@ -69,8 +80,8 @@ pub struct Ray {
     pub el_sigma_deg: f64,
     /// The box spans +- this many sigma.
     pub sigma_multiplier: f64,
-    /// What ended the bearing: "range_model" (the array's own range model),
-    /// "max_range", "ceiling" or "ground".
+    /// What ended the bearing: "range_model" (the array's own range model)
+    /// or "max_range".
     pub limited_by: &'static str,
     /// Where the aim point's range came from: "estimate" (the array's range
     /// model), "assumed" (fixed `[range] assumed_m`) or "last_fix".
@@ -86,6 +97,21 @@ pub struct Ray {
     pub aim_vert_err_m: f64,
     /// Points from start to end, closer together near the sensor.
     pub points: Vec<Point>,
+    /// The stretch of bearing inside the altitude band, if configured and the
+    /// bearing reaches it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub band: Option<Band>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Band {
+    /// Heights above the ground below the bearing, metres.
+    pub min_agl_m: f64,
+    pub max_agl_m: f64,
+    /// Where the bearing enters and leaves the band, and halfway up it.
+    pub start: Point,
+    pub mid: Point,
+    pub end: Point,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -106,11 +132,11 @@ pub struct Fix {
 const RAY_POINTS: usize = 16;
 
 /// The cue for a track update. Its uid follows the track's, so it is stable too.
-pub fn cue(t: &Track, cfg: &CueCfg, noise: &BearingCfg, interval_s: f64) -> Cue {
+pub fn cue(t: &Track, cfg: &CueCfg, noise: &BearingCfg, ground: &Ground, interval_s: f64) -> Cue {
     let base = t.uid.strip_prefix("s2m-").unwrap_or(&t.uid);
     let (kind, ray, fix) = match (t.kind, t.sources.first()) {
         ("single", Some(s)) => {
-            let mut r = ray(s, cfg, noise, t.range_max_m, t.range_source);
+            let mut r = ray(s, cfg, noise, ground, t.range_max_m, t.range_source);
             (r.aim_err_m, r.aim_vert_err_m) = (t.ce_m, t.le_m);
             ("bearing", Some(r), None)
         }
@@ -133,31 +159,26 @@ pub fn cue(t: &Track, cfg: &CueCfg, noise: &BearingCfg, interval_s: f64) -> Cue 
         kind,
         time: t.time,
         stale: t.time + Duration::milliseconds((interval_s * 3000.0).max(3000.0) as i64),
-        sources: t.sources.iter().map(source).collect(),
+        sources: t.sources.iter().map(|s| source(s, ground)).collect(),
         ray,
         fix,
     }
 }
 
-/// Slant range span of a bearing inside the search volume.
-/// `model_max` is where the array's range model says detection ends; the
-/// configured max range still caps it.
-fn span(cfg: &CueCfg, el_deg: f64, model_max: Option<f64>) -> (f64, f64, &'static str) {
-    let s = el_deg.to_radians().sin();
+/// Slant range span of a bearing's search cone: from the configured minimum
+/// out to the arrays' maximum range (or where the array's range model says
+/// detection ends, if nearer). The cone is not cut short by the ceiling or the
+/// ground: near the horizon the elevation error is so large (15 deg) that the
+/// measured elevation alone says little about where the bearing meets either.
+fn span(cfg: &CueCfg, model_max: Option<f64>) -> (f64, f64, &'static str) {
     let (mut max, mut by) = (cfg.max_range_m, "max_range");
     if let Some(m) = model_max.filter(|m| *m > 0.0 && *m < max) {
         (max, by) = (m, "range_model");
     }
-    if s > 1e-6 && cfg.ceiling_m / s < max {
-        (max, by) = (cfg.ceiling_m / s, "ceiling");
-    }
-    if s < -1e-6 && cfg.floor_m / -s < max {
-        (max, by) = (cfg.floor_m / -s, "ground");
-    }
     (cfg.min_range_m.min(max * 0.5), max, by)
 }
 
-fn ray(s: &translate::Source, cfg: &CueCfg, noise: &BearingCfg, model_max: Option<f64>, range_source: &'static str) -> Ray {
+fn ray(s: &translate::Source, cfg: &CueCfg, noise: &BearingCfg, ground: &Ground, model_max: Option<f64>, range_source: &'static str) -> Ray {
     let (az, el) = (s.abs_azimuth_deg, s.abs_elevation_deg);
     let (sensor_lat, sensor_lon, sensor_hae) = (s.sensor.lat, s.sensor.lon, s.sensor.hae);
     let az_sigma = noise.azimuth_sigma.at(el);
@@ -166,10 +187,12 @@ fn ray(s: &translate::Source, cfg: &CueCfg, noise: &BearingCfg, model_max: Optio
     let half_az = (k * az_sigma).min(89.0).to_radians();
     let low = (el - k * el_sigma).clamp(-89.9, 89.9).to_radians();
     let high = (el + k * el_sigma).clamp(-89.9, 89.9).to_radians();
-    let (ground, ceiling) = (sensor_hae - cfg.floor_m, sensor_hae + cfg.ceiling_m);
-    let (min, max, limited_by) = span(cfg, el, model_max);
+    let sensor = (sensor_lat, sensor_lon, sensor_hae);
+    let ceiling = sensor_hae + cfg.ceiling_m;
+    let (min, max, limited_by) = span(cfg, model_max);
     let at = |r: f64| {
         let (lat, lon, hae) = geo::project(sensor_lat, sensor_lon, sensor_hae, az, el, r);
+        let ground = ground.at(sensor, lat, lon).min(ceiling);
         let horiz = r * el.to_radians().cos();
         Point {
             lat,
@@ -198,16 +221,23 @@ fn ray(s: &translate::Source, cfg: &CueCfg, noise: &BearingCfg, model_max: Optio
         end: points[RAY_POINTS - 1],
         aim: at(s.range_m.clamp(min, max)),
         points,
+        band: cfg.band_agl_m.and_then(|[lo, hi]| {
+            let (r0, rm, r1) = terrain::band(ground, sensor, az, el, min, max, lo, hi)?;
+            Some(Band { min_agl_m: lo, max_agl_m: hi, start: at(r0), mid: at(rm), end: at(r1) })
+        }),
     }
 }
 
-fn source(s: &translate::Source) -> Source {
+fn source(s: &translate::Source, ground: &Ground) -> Source {
+    let g = ground.terrain_at(s.sensor.lat, s.sensor.lon);
     Source {
         node: s.node.clone(),
         candidate: s.candidate.clone(),
         sensor_lat: s.sensor.lat,
         sensor_lon: s.sensor.lon,
         sensor_hae: s.sensor.hae,
+        sensor_ground_hae: g,
+        sensor_agl_m: g.map(|g| s.sensor.hae - g),
         az_deg: s.abs_azimuth_deg,
         el_deg: s.abs_elevation_deg,
     }
@@ -256,39 +286,51 @@ mod tests {
     }
 
     fn cue_of(t: &Track) -> Cue {
-        cue(t, &CueCfg::default(), &BearingCfg::default(), 0.5)
+        cue(t, &CueCfg::default(), &BearingCfg::default(), &Ground::flat(CueCfg::default().floor_m), 0.5)
     }
 
     #[test]
-    fn bearing_box_clipped_by_ceiling() {
+    fn bearing_cone_runs_to_max_range() {
         let c = cue_of(&single(120.0, 30.0));
         assert_eq!((c.kind, c.uid.as_str(), c.track.as_str()), ("bearing", "s2m-cue-n-c", "s2m-n-c"));
         let ray = c.ray.unwrap();
-        // 400 m ceiling at 30 deg up ends the bearing at 800 m slant.
-        assert_eq!(ray.limited_by, "ceiling");
-        assert!((ray.end.range_m - 800.0).abs() < 1e-6);
-        assert!((ray.end.hae - (O.2 + 400.0)).abs() < 1e-6);
+        // Not cut at the 400 m ceiling (800 m slant at 30 deg up): out to max range.
+        assert_eq!(ray.limited_by, "max_range");
+        assert!((ray.end.range_m - CueCfg::default().max_range_m).abs() < 1e-6);
         // Default tables at 30 deg: azimuth 2.3, elevation 3.8 deg; box +- 2 sigma.
         assert!((ray.az_sigma_deg - 2.3).abs() < 1e-9 && (ray.el_sigma_deg - 3.8).abs() < 1e-9);
-        let horiz = 800.0 * 30f64.to_radians().cos();
+        let horiz = ray.end.range_m * 30f64.to_radians().cos();
         assert!((ray.end.half_width_m - horiz * 4.6f64.to_radians().tan()).abs() < 1e-6);
-        assert!((ray.end.bottom_hae - (O.2 + horiz * 22.4f64.to_radians().tan())).abs() < 1e-6);
         assert!((ray.end.top_hae - (O.2 + 400.0)).abs() < 1e-6, "top held at the ceiling");
         assert!((ray.aim.range_m - 300.0).abs() < 1e-9);
         assert_eq!(ray.points.len(), RAY_POINTS);
         for p in &ray.points {
             let (az, el, r) = geo::look([0.0; 3], geo::enu(O, (p.lat, p.lon, p.hae)));
             assert!((az - 120.0).abs() < 1e-6 && (el - 30.0).abs() < 1e-6 && (r - p.range_m).abs() < 1e-6);
-            assert!(p.bottom_hae <= p.hae && p.hae <= p.top_hae);
         }
     }
 
     #[test]
-    fn low_bearing_stops_at_ground_and_box_floor_is_ground() {
+    fn low_bearing_is_not_cut_at_the_ground() {
+        // Measured 1 deg down: the centre line meets the floor at ~286 m, but
+        // with 15 deg of elevation error the target may well be beyond it.
         let ray = cue_of(&single(0.0, -1.0)).ray.unwrap();
-        assert_eq!(ray.limited_by, "ground");
-        assert!((ray.end.hae - (O.2 - 5.0)).abs() < 1e-6);
-        assert!(ray.points.iter().all(|p| p.bottom_hae >= O.2 - 5.0 - 1e-9));
+        assert_eq!(ray.limited_by, "max_range");
+        assert!((ray.aim.range_m - 300.0).abs() < 1e-9, "aim not pulled in");
+        assert!(ray.points.iter().all(|p| p.bottom_hae >= O.2 - 5.0 - 1e-9), "box floor still the ground");
+    }
+
+    #[test]
+    fn bearing_cue_carries_the_altitude_band() {
+        // Sensor 5 m above flat ground, 30 deg up: 20-155 m above ground from
+        // 30 m to 300 m slant, halfway up (87.5 m) at 165 m.
+        let cfg = CueCfg { band_agl_m: Some([20.0, 155.0]), ..CueCfg::default() };
+        let c = cue(&single(120.0, 30.0), &cfg, &BearingCfg::default(), &Ground::flat(5.0), 0.5);
+        let b = c.ray.unwrap().band.unwrap();
+        assert!((b.start.range_m - 30.0).abs() <= 2.0 && (b.mid.range_m - 165.0).abs() <= 2.0 && (b.end.range_m - 300.0).abs() <= 2.0);
+        assert!((b.end.hae - (O.2 - 5.0 + 155.0)).abs() <= 1.5, "band top is 155 m above the ground");
+        // Without a band configured, none.
+        assert!(cue_of(&single(120.0, 30.0)).ray.unwrap().band.is_none());
     }
 
     #[test]

@@ -173,6 +173,25 @@
   .fl { white-space:pre-wrap; word-break:break-all; border-bottom:1px solid rgba(255,255,255,.04); padding:2px 0; }
   .fl .t { color:var(--muted); } .fl .k { color:var(--accent); font-weight:600; }
   .fl.bad .k { color:var(--red); } .fl.sys { color:var(--yellow); }
+  /* Outputs */
+  .outrow { display:grid; align-items:center; gap:12px; padding:10px 14px; border-top:1px solid var(--line);
+            grid-template-columns:14px minmax(110px,1fr) minmax(150px,1.2fr) minmax(180px,1.6fr) minmax(130px,1fr) 170px; }
+  .outrow.head { border-top:0; font-size:12px; color:var(--muted); text-transform:uppercase; letter-spacing:.05em; }
+  .outrow .dot { justify-self:center; }
+  .outrow.up .dot { background:var(--green); box-shadow:0 0 6px var(--green); }
+  .outrow.err .dot { background:var(--red); }
+  .outrow.off { opacity:.55; } .outrow.off .dot { background:var(--gray); }
+  .outrow .actions { display:flex; gap:4px; justify-content:flex-end; }
+  .outrow .actions button { padding:5px 8px; border:1px solid var(--line); }
+  #outForm { margin-top:10px; }
+  #outForm select { flex:1 1 150px; }
+  #outForm input.port { flex:0 1 90px; } #outForm input.ttl { flex:0 1 70px; }
+  @media (max-width:720px) {
+    .outrow { grid-template-columns:14px 1fr; }
+    .outrow.head { display:none; }
+    .outrow > :not(.dot):not(.name) { grid-column:2; }
+    .outrow .actions { justify-content:flex-start; }
+  }
 </style>
 </head>
 <body>
@@ -219,6 +238,31 @@
       </div>
       <div id="inspLog"></div>
     </div>
+    <h2 style="margin-top:22px">Outputs</h2>
+    <p class="muted" style="margin:0 0 10px">Where s2m's CoT goes. <b>Camera cue</b> sends only the triaged target (one point the camera should look at); <b>All detections</b> sends every s2m track; <b>Lines of bearing</b> sends a line from each sensor to each drone it hears (TAK drawings, e.g. for WinTAK). Changes apply at once.</p>
+    <div class="list" id="outList"></div>
+    <form id="outForm" autocomplete="off">
+      <input type="hidden" id="o-id">
+      <input id="o-name" placeholder="Name (e.g. PTZ camera)" required>
+      <select id="o-content" title="What to send">
+        <option value="camera">Camera cue (triaged target)</option>
+        <option value="detections">All detections (s2m tracks)</option>
+        <option value="lobs">Lines of bearing (sensor to drone)</option>
+      </select>
+      <select id="o-net" title="Transport">
+        <option value="udp/unicast">UDP unicast</option>
+        <option value="udp/multicast">UDP multicast</option>
+        <option value="udp/broadcast">UDP broadcast</option>
+        <option value="tcp/unicast">TCP (client)</option>
+      </select>
+      <input id="o-host" placeholder="IP address, group or hostname" required>
+      <input id="o-port" class="port" placeholder="Port" inputmode="numeric" required>
+      <input id="o-ttl" class="ttl" placeholder="TTL" inputmode="numeric" value="1" title="Multicast TTL (hops)">
+      <label class="chk"><input type="checkbox" id="o-enabled" checked> Enabled</label>
+      <button class="primary" type="submit" id="o-save">Add output</button>
+      <button class="ghost" type="button" id="o-cancel" style="display:none">Cancel</button>
+      <div class="formmsg" id="o-msg"></div>
+    </form>
   </div>
 
   <!-- MAP VIEW -->
@@ -226,8 +270,12 @@
     <div class="maptools">
       <button class="ghost" id="refreshGps" title="Re-sample each sensor's GPS (10 readings averaged) and lock it">↻ Refresh sensor GPS</button>
       <span class="legend"><span class="lg circle"></span> Radio <span class="lg square"></span> Sensor ▲ CoT track</span>
+      <button class="ghost" onclick="location.href='/3d'" title="3D view: search volumes in the air, tilt and rotate">⛰ 3D view</button>
       <button class="ghost" id="evToggle" title="Recorded detection events: replay them on the map">◷ Events</button>
+      <button class="ghost" id="poiBtn" title="Drag a box on the map: detections nearest a POI box get the camera">▭ POI box</button>
+      <button class="ghost" id="simBtn" title="Run a simulated swarm">▶ Sim</button>
       <span id="trackcount" class="mapmsg"></span>
+      <span id="camstat" class="mapmsg"></span>
       <span id="gpsmsg" class="mapmsg"></span>
     </div>
     <div id="mapWrap">
@@ -253,6 +301,22 @@
 const LABEL = { green:"Steady", yellow:"Packet drops", red:"Offline", pending:"Checking…" };
 const COLOR = { green:"#22c55e", yellow:"#eab308", red:"#ef4444", pending:"#64748b" };
 const $ = id => document.getElementById(id);
+// Copy text to the clipboard. navigator.clipboard needs HTTPS or localhost;
+// the dashboard is plain HTTP on the LAN, so fall back to execCommand.
+function copyText(text) {
+  if (navigator.clipboard && window.isSecureContext)
+    return navigator.clipboard.writeText(text).then(() => true, () => copyFallback(text));
+  return Promise.resolve(copyFallback(text));
+}
+function copyFallback(text) {
+  const ta = document.createElement("textarea");
+  ta.value = text; ta.setAttribute("readonly", ""); ta.style.position = "fixed"; ta.style.opacity = "0";
+  document.body.appendChild(ta); ta.select();
+  let ok = false;
+  try { ok = document.execCommand("copy"); } catch (e) {}
+  ta.remove();
+  return ok;
+}
 const esc = s => String(s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 let last = [];
 let editing = null;  // IP of the row currently open for editing
@@ -401,6 +465,14 @@ async function tick(force) {
     render(data, force);
     if (mapReady && !rp) updateTracks(tr);  // during a replay the recording drives tracks and cues
     if (mapReady) { try { updateOverlays(await (await fetch("/api/overlays")).json()); } catch (e) {} }
+    if (mapReady && !rp) {
+      try {
+        const [tri, cam] = await Promise.all([fetch("/api/triage").then(r => r.json()), fetch("/api/camera").then(r => r.json())]);
+        priorityTrack = tri.target ? tri.target.track : null;
+        updateCamera(cam, tri);
+      } catch (e) {}
+      poiRefresh();
+    }
     if (mapReady && !rp) { try { const r = await fetch("/api/s2m/cues"); if (r.ok) updateCues(await r.json()); } catch (e) {} }
     $("err").style.display = "none";
   } catch (e) { $("err").style.display = "block"; }
@@ -470,6 +542,43 @@ function baseLayers() {
 function initMap() {
   if (mapReady) return;
   map = L.map("map", { worldCopyJump:true }).setView([39.5, -98.35], 4);  // US fallback
+  // Right-click (long-press on touch): show the coordinates there and copy them.
+  map.on("contextmenu", async e => {
+    const text = `${e.latlng.lat.toFixed(6)}, ${e.latlng.lng.toFixed(6)}`;
+    const ok = await copyText(text);
+    L.popup({ className:"coordpop" }).setLatLng(e.latlng)
+      .setContent(`<b>${text}</b><br><span style="color:#888">${ok ? "copied to clipboard" : "select and copy"}</span>`
+        + `<br><a href="#" class="coordcopy" data-c="${text}">copy again</a>`)
+      .openOn(map);
+  });
+  map.getContainer().addEventListener("click", e => {
+    const a = e.target.closest(".coordcopy");
+    if (a) { e.preventDefault(); copyText(a.dataset.c).then(ok => { a.textContent = ok ? "copied ✓" : "copy failed"; }); }
+  });
+  // POI boxes: press "▭ POI box", then drag on the map.
+  map.on("mousedown", e => {
+    if (!poiDraw) return;
+    poiDraw.start = e.latlng;
+    poiDraw.rect = L.rectangle([e.latlng, e.latlng], { color:POI_COLOR, weight:2, dashArray:"6 4", fillOpacity:0.1 }).addTo(map);
+  });
+  map.on("mousemove", e => {
+    if (poiDraw && poiDraw.rect) poiDraw.rect.setBounds(L.latLngBounds(poiDraw.start, e.latlng));
+  });
+  map.on("mouseup", e => {
+    if (!poiDraw || !poiDraw.rect) return;
+    const b = L.latLngBounds(poiDraw.start, e.latlng);
+    if (map.latLngToContainerPoint(b.getNorthEast()).distanceTo(map.latLngToContainerPoint(b.getSouthWest())) < 10) return poiCancel();
+    poiFinish(b);
+  });
+  map.getContainer().addEventListener("click", async e => {
+    const a = e.target.closest(".poidel");
+    if (!a) return;
+    e.preventDefault();
+    await fetch("/api/poi?id=" + encodeURIComponent(a.dataset.id), { method:"DELETE" });
+    map.closePopup();
+    poiRefresh._sig = null;
+    poiRefresh();
+  });
   const layers = baseLayers();
   layers["OpenStreetMap"].addTo(map);
   L.control.layers(layers, null, { collapsed:false }).addTo(map);
@@ -579,7 +688,7 @@ function updateOverlays(list) {
   }
 }
 
-// ---- s2m search cues: a wedge along a single-array bearing, a circle round a fix ----
+// ---- s2m search cues: a cone (wedge in plan) along a single-array bearing, a circle round a fix ----
 let cueLayers = {};
 function destPoint(lat, lon, brgDeg, m) {
   const R = 6371008.8, d = m / R, b = brgDeg * Math.PI / 180;
@@ -588,56 +697,166 @@ function destPoint(lat, lon, brgDeg, m) {
   const l2 = l1 + Math.atan2(Math.sin(b) * Math.sin(d) * Math.cos(p1), Math.cos(d) - Math.sin(p1) * Math.sin(p2));
   return [p2 * 180 / Math.PI, l2 * 180 / Math.PI];
 }
+// ---- camera triage: POI boxes, the sim camera and where it points ----
+// Triage (triage.py on the Pi) picks one detection for the camera: nearest a
+// POI box, else nearest the camera. Only it goes to the camera as CoT; the sim
+// camera slews from that CoT. Drawn here: POI boxes (purple), the camera's
+// actual pointing (solid cyan), its cue (dashed), the priority detection (★).
+const POI_COLOR = "#a855f7", CAM_COLOR = "#06b6d4";
+let priorityTrack = null, poiLayers = {}, camLayer = null, poiDraw = null;
+async function poiRefresh() {
+  let list;
+  try { list = await (await fetch("/api/poi")).json(); } catch (e) { return; }
+  const sig = JSON.stringify(list);
+  if (poiRefresh._sig === sig) return;
+  poiRefresh._sig = sig;
+  for (const l of Object.values(poiLayers)) map.removeLayer(l);
+  poiLayers = {};
+  for (const p of list) {
+    poiLayers[p.id] = L.rectangle(p.bounds, { color:POI_COLOR, weight:2, dashArray:"6 4", fillColor:POI_COLOR, fillOpacity:0.08 })
+      .bindTooltip(esc(p.name), { permanent:true, direction:"center", className:"mklabel" })
+      .bindPopup(`<b>${esc(p.name)}</b><br><span style="color:#888">POI box: detections nearest it get the camera</span>`
+        + `<br><a href="#" class="poidel" data-id="${esc(p.id)}">Delete this box</a>`)
+      .addTo(map);
+  }
+}
+function poiStart() {
+  if (poiDraw) return poiCancel();
+  poiDraw = { start:null, rect:null };
+  map.dragging.disable();
+  map.getContainer().style.cursor = "crosshair";
+  $("poiBtn").textContent = "Drag a box on the map… (Esc cancels)";
+}
+function poiCancel() {
+  if (poiDraw && poiDraw.rect) map.removeLayer(poiDraw.rect);
+  poiDraw = null;
+  map.dragging.enable();
+  map.getContainer().style.cursor = "";
+  $("poiBtn").textContent = "▭ POI box";
+}
+async function poiFinish(bounds) {
+  const name = prompt("Name for this POI box:", "POI " + (Object.keys(poiLayers).length + 1));
+  poiCancel();
+  if (name === null) return;
+  const b = [[bounds.getSouth(), bounds.getWest()], [bounds.getNorth(), bounds.getEast()]];
+  const r = await fetch("/api/poi", { method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({ name, bounds:b }) });
+  if (!r.ok) alert("Could not save the box: " + ((await r.json()).error || r.status));
+  poiRefresh._sig = null;
+  poiRefresh();
+}
+function camIcon(pan) {
+  return L.divIcon({ className:"", iconSize:[26,26], iconAnchor:[13,13],
+    html:`<svg width="26" height="26" viewBox="0 0 26 26" style="transform:rotate(${pan}deg)">`
+      + `<path d="M13 1 L19 11 L7 11 Z" fill="${CAM_COLOR}" stroke="#fff" stroke-width="1"/>`
+      + `<rect x="6" y="10" width="14" height="11" rx="2" fill="${CAM_COLOR}" stroke="#fff" stroke-width="1.5"/>`
+      + `<circle cx="13" cy="15.5" r="3" fill="#0f1419"/></svg>` });
+}
+function updateCamera(cam, tri) {
+  if (camLayer) { map.removeLayer(camLayer); camLayer = null; }
+  const t = tri && tri.target;
+  const fm = t && t.framing;
+  const fmText = fm ? ` · band ${fm.band_agl_m[0]}–${fm.band_agl_m[1]} m needs ${fm.need_h_deg.toFixed(1)}×${fm.need_v_deg.toFixed(1)}° of ${fm.fov_h_deg}×${fm.fov_v_deg.toFixed(1)}°`
+    + (fm.fits ? " ✓" : ` · frame ${fm.frame}/${fm.frames}`) : "";
+  const lk = cam && cam.locked, fp = cam && cam.footprint_m ? ` · frame ${cam.footprint_m[0]}×${cam.footprint_m[1]} m` : "";
+  $("camstat").textContent = !cam || !cam.camera ? ""
+    : lk ? `Camera LOCKED on ${lk.name} · ${(lk.range_m / 1000).toFixed(2)} km · ${cam.takedown_s ? `lasing ${Math.min(lk.for_s, cam.takedown_s).toFixed(1)}/${cam.takedown_s} s` : `${lk.for_s.toFixed(0)} s`}${fp}`
+    : t ? `Camera → ${t.track.replace(/^s2m-/, "SQH ")} (${t.kind}${t.poi ? `, ${t.dist_m} m from ${t.poi}` : ""}) · ${cam.state}${fmText}${fp}`
+    : `Camera idle${tri && tri.reason ? ": " + tri.reason : ""}`;
+  if (!cam || !cam.camera) return;
+  const c = cam.camera, g = L.layerGroup();
+  // The camera's beam and field of view, where it points now: green once it
+  // has identified the drone and locked on, amber while stepping along an
+  // altitude band too big for one frame, cyan otherwise.
+  const LOCK_COLOR = "#22c55e", beamCol = lk ? LOCK_COLOR : (fm && !fm.fits ? "#f59e0b" : CAM_COLOR);
+  const dist = lk ? lk.range_m : cam.cue ? cam.cue.range_m : null;
+  const len = dist ? Math.max(dist * Math.cos(cam.tilt_deg * Math.PI / 180), 80) : 300;
+  L.polyline([[c.lat, c.lon], destPoint(c.lat, c.lon, cam.pan_deg, len)], { color:beamCol, weight: lk ? 4 : 3, opacity:0.95 }).addTo(g);
+  if (cam.fov_h_deg && dist) {
+    const reach = len * 1.15;
+    L.polygon([[c.lat, c.lon], destPoint(c.lat, c.lon, cam.pan_deg - cam.fov_h_deg / 2, reach), destPoint(c.lat, c.lon, cam.pan_deg + cam.fov_h_deg / 2, reach)],
+      { color:beamCol, weight:0, fillColor:beamCol, fillOpacity: lk ? 0.2 : 0.1 })
+      .bindTooltip(`Camera view ${cam.fov_h_deg}°×${cam.fov_v_deg}° at pan ${cam.pan_deg.toFixed(1)}° tilt ${cam.tilt_deg.toFixed(1)}°`
+        + (cam.footprint_m ? ` · covers ${cam.footprint_m[0]}×${cam.footprint_m[1]} m at ${Math.round(dist)} m` : "")
+        + (lk ? ` · LOCKED on ${esc(lk.name)} for ${lk.for_s.toFixed(0)} s`
+          : fm ? ` · altitude band ${fm.band_agl_m[0]}–${fm.band_agl_m[1]} m needs ${fm.need_h_deg.toFixed(1)}°×${fm.need_v_deg.toFixed(1)}°`
+            + (fm.fits ? " (fits)" : ` (frame ${fm.frame} of ${fm.frames}, ${fm.dwell_s} s each)`) + (fm.in_poi ? " · inside the POI box" : "") : ""),
+        { sticky:true }).addTo(g);
+  }
+  if (lk) L.circleMarker([lk.lat, lk.lon], { radius:13, color:LOCK_COLOR, weight:3, fill:false }).addTo(g);
+  if (cam.cue && !lk) {
+    L.circleMarker([cam.cue.lat, cam.cue.lon], { radius:8, color:CAM_COLOR, weight:2, fill:false }).addTo(g);
+  }
+  const ranking = tri && tri.ranking ? `<br>ranking: ${esc(tri.ranking)}` : "";
+  const cands = tri && tri.candidates && tri.candidates.length
+    ? "<br>" + tri.candidates.map(x => `${esc(x.track.replace(/^s2m-/, "SQH "))} ${x.kind} ${x.dist_m} m${x.poi ? " to " + esc(x.poi) : ""}`).join("<br>") : "";
+  L.marker([c.lat, c.lon], { icon:camIcon(cam.pan_deg), zIndexOffset:1200 })
+    .bindTooltip(`${esc(c.name)} · pan ${cam.pan_deg.toFixed(0)}° tilt ${cam.tilt_deg.toFixed(0)}° · ${cam.state}`,
+      { permanent:true, direction:"right", offset:[14,0], className:"mklabel trklabel" })
+    .bindPopup(`<b>${esc(c.name)}</b> (simulated, slews from CoT)<br>pan ${cam.pan_deg.toFixed(1)}°, tilt ${cam.tilt_deg.toFixed(1)}° · ${cam.state}`
+      + (cam.cue ? `<br>cue: ${esc(cam.cue.callsign)}, ${Math.round(cam.cue.range_m)} m` : "")
+      + `<br><span style="color:#888">CoT in on ${esc(cam.listen)} · ${cam.cues_received} received</span>`
+      + (tri && tri.reason ? `<br>triage: ${esc(tri.reason)}` : "") + ranking + cands)
+    .addTo(g);
+  g.addTo(map);
+  camLayer = g;
+}
+
 function updateCues(list) {
-  const sig = JSON.stringify(list.map(c => [c.uid, c.time]));
+  const sig = JSON.stringify([priorityTrack, list.map(c => [c.uid, c.time])]);
   if (updateCues._sig === sig) return;
   updateCues._sig = sig;
   for (const g of Object.values(cueLayers)) map.removeLayer(g);
   cueLayers = {};
   for (const c of list) {
-    const g = L.layerGroup(), name = c.track.replace(/^s2m-/, "SQH ");
+    const g = L.layerGroup(), pri = c.track === priorityTrack;
+    const name = (pri ? "★ " : "") + c.track.replace(/^s2m-/, "SQH ");
     const nodes = c.sources.map(s => s.node).join(", ");
     if (c.kind === "bearing" && c.ray && c.sources.length) {
       const s = c.sources[0], r = c.ray, col = "#f97316";
+      // The search cone's footprint: from the array out to max range, +- the
+      // bearing's azimuth spread. No point error circle: the range is not known.
       const left = r.points.map(p => destPoint(p.lat, p.lon, s.az_deg - 90, p.half_width_m));
       const right = r.points.map(p => destPoint(p.lat, p.lon, s.az_deg + 90, p.half_width_m)).reverse();
-      const est = r.range_source === "estimate";
       const tip = `${esc(name)} · ${esc(s.node)} az ${s.az_deg.toFixed(1)}° el ${s.el_deg.toFixed(1)}°`
-        + ` ±${(r.az_sigma_deg * r.sigma_multiplier).toFixed(1)}° · ${Math.round(r.start.range_m)}–${Math.round(r.end.range_m)} m`
-        + ` (ends at ${esc(r.limited_by === "range_model" ? "array's range model" : r.limited_by.replace("_", " "))})`
-        + ` · alt ${Math.round(r.aim.bottom_hae)}–${Math.round(r.aim.top_hae)} m at aim`;
-      L.polygon([...left, ...right], { color:col, weight:1.5, fillColor:col, fillOpacity:0.15 })
+        + ` · cone ±${(r.az_sigma_deg * r.sigma_multiplier).toFixed(1)}° az, ±${(r.el_sigma_deg * r.sigma_multiplier).toFixed(1)}° el`
+        + ` · out to ${Math.round(r.end.range_m)} m${r.limited_by === "range_model" ? " (array's range model)" : " (max range)"}`;
+      L.polygon([[s.sensor_lat, s.sensor_lon], ...left, ...right], { color: pri ? CAM_COLOR : col, weight: pri ? 3 : 1.5, fillColor:col, fillOpacity:0.15 })
         .bindTooltip(tip, { sticky:true }).addTo(g);
       L.polyline([[s.sensor_lat, s.sensor_lon], [r.end.lat, r.end.lon]], { color:col, weight:2, dashArray:"6 5" }).addTo(g);
-      // Error circle round the point: 1 sigma horizontal, from the range model's
-      // spread and the bearing errors (dashed when the range is only assumed).
-      if (r.aim_err_m > 0)
-        L.circle([r.aim.lat, r.aim.lon], { radius:r.aim_err_m, color:col, weight:1.5, dashArray: est ? null : "5 5",
-          fillColor:col, fillOpacity: est ? 0.12 : 0.04 })
-          .bindTooltip(`${esc(name)} · ${est ? "range from array's model" : "range assumed"} ${Math.round(r.aim.range_m)} m`
-            + ` · ±${Math.round(r.aim_err_m)} m horizontal · ${Math.round(r.aim.hae)} ±${Math.round(r.aim_vert_err_m)} m HAE`, { sticky:true }).addTo(g);
+      if (r.band) {
+        // The stretch of bearing inside the altitude band: where the camera looks.
+        const b = r.band;
+        L.polyline([[b.start.lat, b.start.lon], [b.end.lat, b.end.lon]], { color: pri ? CAM_COLOR : col, weight:7, opacity:0.75, lineCap:"butt" })
+          .bindTooltip(`${esc(name)} · altitude band ${Math.round(b.min_agl_m)}–${Math.round(b.max_agl_m)} m above ground`
+            + ` · ${Math.round(b.start.range_m)}–${Math.round(b.end.range_m)} m from ${esc(s.node)}`
+            + (s.sensor_agl_m != null ? ` (array ${Math.round(s.sensor_agl_m)} m above ground)` : ""), { sticky:true }).addTo(g);
+      }
     } else if (c.kind === "fix" && c.fix) {
       const f = c.fix, col = "#dc2626";
       for (const s of c.sources) {
         L.polyline([[s.sensor_lat, s.sensor_lon], [f.lat, f.lon]], { color:col, weight:1.5, dashArray:"4 5", opacity:0.7 }).addTo(g);
       }
-      L.circle([f.lat, f.lon], { radius:Math.max(f.err_m, 5), color:col, weight:2, fillColor:col, fillOpacity:0.15 })
+      L.circle([f.lat, f.lon], { radius:Math.max(f.err_m, 5), color: pri ? CAM_COLOR : col, weight: pri ? 3 : 2, fillColor:col, fillOpacity:0.15 })
         .bindTooltip(`${esc(name)} fix from ${esc(nodes)} · ±${Math.round(f.err_m)} m · ${Math.round(f.hae)} m HAE ±${Math.round(f.vert_err_m)}`
           + (f.speed_mps != null ? ` · ${Math.round(f.course_deg)}° ${(f.speed_mps * 1.94384).toFixed(0)} kn` : ""), { sticky:true }).addTo(g);
     } else continue;
     // The s2m track itself: our processed position, labelled like other tracks.
     const at = c.kind === "fix" ? c.fix : c.ray.aim, mc = c.kind === "fix" ? "#dc2626" : "#f97316";
-    const vErr = c.kind === "fix" ? c.fix.vert_err_m : c.ray.aim_vert_err_m;
+    const vErr = c.kind === "fix" ? c.fix.vert_err_m : (["estimate", "band"].includes(c.ray.range_source) ? c.ray.aim_vert_err_m : 0);
     const icon = L.divIcon({ className:"", iconSize:[16,16], iconAnchor:[8,8],
       html:`<svg width="16" height="16"><path d="M8 1 L15 8 L8 15 L1 8 Z" fill="${mc}" stroke="#fff" stroke-width="1.5"/></svg>` });
     L.marker([at.lat, at.lon], { icon, zIndexOffset:1100 })
       .bindTooltip(`${esc(name)} · ${Math.round(at.hae)}${vErr ? ` ±${Math.round(vErr)}` : ""} m`
-        + (c.kind === "bearing" && c.ray.range_source !== "estimate" ? " (range?)" : ""), { permanent:true, direction:"right", offset:[9,0], className:"mklabel trklabel" })
+        + (c.kind === "bearing" && !["estimate", "band"].includes(c.ray.range_source) ? " (range?)" : ""), { permanent:true, direction:"right", offset:[9,0], className:"mklabel trklabel" })
       .bindPopup(`<b>${esc(name)}</b><br><span style="color:#888">s2m ${c.kind === "fix" ? "fix" : "single-array bearing"} · ${esc(nodes)}</span>`
         + `<br>${at.lat.toFixed(6)}, ${at.lon.toFixed(6)} · ${Math.round(at.hae)} m HAE`
-        + (c.kind === "bearing" ? (c.ray.range_source === "estimate"
+        + (c.kind === "bearing" ? (c.ray.range_source === "band" && c.ray.band
+            ? `<br>halfway up the ${Math.round(c.ray.band.min_agl_m)}–${Math.round(c.ray.band.max_agl_m)} m altitude band: ${Math.round(c.ray.aim.range_m)} m along the bearing,`
+              + ` ±${Math.round(c.ray.aim_err_m)} m (an assumed altitude, not a measured range)`
+            : c.ray.range_source === "estimate"
             ? `<br>range ${Math.round(c.ray.aim.range_m)} m from the array's range model (50% detection distance), ±${Math.round(c.ray.aim_err_m)} m`
-            : `<br>range assumed (${Math.round(c.ray.aim.range_m)} m): position is a guess along the bearing`) : ""))
+            : `<br>range assumed (${Math.round(c.ray.aim.range_m)} m): position is a guess along the bearing`) : "")
+        + c.sources.filter(s => s.sensor_agl_m != null).map(s => `<br><span style="color:#888">${esc(s.node)}: ${Math.round(s.sensor_hae)} m GPS HAE, ground ${Math.round(s.sensor_ground_hae)} m → ${Math.round(s.sensor_agl_m)} m above ground</span>`).join(""))
       .addTo(g);
     g.addTo(map); cueLayers[c.uid] = g;
   }
@@ -658,6 +877,8 @@ function rpShow() {
   const f = rpFrame(), m = rp.meta;
   computeMatches(last, f.tracks);
   updateTracks(f.tracks);
+  priorityTrack = f.triage && f.triage.target ? f.triage.target.track : null;
+  updateCamera(f.simcam || null, f.triage || null);
   updateCues(f.cues);
   $("rpSlider").value = rp.t - m.start;
   const rel = rp.t - m.detect_start;
@@ -729,6 +950,8 @@ async function evRefresh() {
   try { evList = await (await fetch("/api/events")).json(); } catch (e) { return; }
   evRender();
 }
+$("poiBtn").addEventListener("click", () => { if (mapReady) poiStart(); });
+document.addEventListener("keydown", e => { if (e.key === "Escape" && poiDraw) poiCancel(); });
 $("evToggle").addEventListener("click", () => { $("evPanel").classList.toggle("open"); evRefresh(); });
 $("evClose").addEventListener("click", () => $("evPanel").classList.remove("open"));
 $("evList").addEventListener("click", e => { const el = e.target.closest("[data-ev]"); if (el) rpStart(el.dataset.ev); });
@@ -915,7 +1138,93 @@ async function s2mTick() {
     s2mNodes = [];
   }
   s2mRender();
+  outTick();
 }
+
+
+// ---------- Outputs (S2M tab) ----------
+let outCfg = [];
+function outRender() {
+  const now = Date.now() / 1000;
+  const rows = outCfg.map(o => {
+    const st = o.status;
+    const recentErr = st && st.last_error_t && (!st.last_sent || st.last_error_t > st.last_sent);
+    const cls = !o.enabled ? "off" : recentErr ? "err" : st && st.sent ? "up" : "";
+    const state = !o.enabled ? "disabled"
+      : recentErr ? `<span class="s2merr">${esc(st.last_error)}</span>`
+      : st && st.last_sent ? `${st.sent} sent, last ${Math.round(now - st.last_sent)}s ago${st.dropped ? `, ${st.dropped} dropped` : ""}`
+      : "nothing to send yet";
+    return `<div class="outrow ${cls}">
+      <span class="dot"></span>
+      <span class="name">${esc(o.name)}</span>
+      <span class="muted">${esc(o.content_label)}</span>
+      <span class="ip">${esc(o.dest)}</span>
+      <span class="muted">${state}</span>
+      <span class="actions">
+        <button class="ghost" data-otoggle="${esc(o.id)}">${o.enabled ? "Disable" : "Enable"}</button>
+        <button class="ghost" data-oedit="${esc(o.id)}">Edit</button>
+        <button class="ghost" data-odel="${esc(o.id)}">Delete</button>
+      </span>
+    </div>`;
+  }).join("");
+  $("outList").innerHTML = outCfg.length
+    ? `<div class="outrow head"><span></span><span>Name</span><span>Content</span><span>Destination</span><span>Status</span><span></span></div>` + rows
+    : `<div class="outrow"><span></span><span class="muted">No outputs: nothing is sent.</span></div>`;
+}
+async function outTick() {
+  try {
+    const r = await fetch("/api/outputs");
+    if (r.ok) { outCfg = (await r.json()).outputs; outRender(); }
+  } catch (e) {}
+}
+function outNetChanged() {
+  const net = $("o-net").value;
+  $("o-ttl").style.display = net === "udp/multicast" ? "" : "none";
+  $("o-host").placeholder = net === "udp/multicast" ? "Group (e.g. 239.2.3.1)"
+    : net === "udp/broadcast" ? "Broadcast address (e.g. 10.2.60.255)" : "IP address or hostname";
+}
+$("o-net").addEventListener("change", outNetChanged);
+function outFormReset() {
+  $("o-id").value = ""; $("outForm").reset(); $("o-ttl").value = "1"; $("o-enabled").checked = true;
+  $("o-save").textContent = "Add output"; $("o-cancel").style.display = "none"; $("o-msg").textContent = "";
+  outNetChanged();
+}
+$("o-cancel").addEventListener("click", outFormReset);
+async function outPost(o) {
+  const r = await fetch("/api/outputs", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(o) });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j.error || r.status);
+  return j;
+}
+$("outForm").addEventListener("submit", async e => {
+  e.preventDefault();
+  const [transport, mode] = $("o-net").value.split("/");
+  const o = { name: $("o-name").value, content: $("o-content").value, transport, mode,
+              host: $("o-host").value.trim(), port: $("o-port").value.trim(), ttl: $("o-ttl").value.trim() || 1,
+              enabled: $("o-enabled").checked };
+  if ($("o-id").value) o.id = $("o-id").value;
+  try { await outPost(o); outFormReset(); outTick(); }
+  catch (err) { $("o-msg").textContent = err.message; }
+});
+$("outList").addEventListener("click", async e => {
+  const d = e.target.dataset;
+  const o = outCfg.find(x => x.id === (d.otoggle || d.oedit || d.odel));
+  if (!o) return;
+  if (d.otoggle) {
+    try { await outPost({ ...o, enabled: !o.enabled }); } catch (err) { alert(err.message); }
+  } else if (d.oedit) {
+    $("o-id").value = o.id; $("o-name").value = o.name; $("o-content").value = o.content;
+    $("o-net").value = `${o.transport}/${o.mode}`; $("o-host").value = o.host; $("o-port").value = o.port;
+    $("o-ttl").value = o.ttl; $("o-enabled").checked = o.enabled;
+    $("o-save").textContent = "Save"; $("o-cancel").style.display = ""; $("o-msg").textContent = "";
+    outNetChanged(); $("o-name").focus();
+  } else if (d.odel) {
+    if (!confirm(`Delete output "${o.name}" (${o.dest})?`)) return;
+    await fetch("/api/outputs?id=" + encodeURIComponent(o.id), { method: "DELETE" });
+  }
+  outTick();
+});
+outNetChanged();
 
 $("s2mList").addEventListener("click", e => {
   const ins = e.target.dataset.insp;
@@ -981,6 +1290,102 @@ try { startTab = localStorage.getItem("tab") || "status"; } catch (e) {}
 showTab(startTab);
 tick();
 setInterval(tick, 1000);
+
+// Simulated truth drones on the map: white, with a short trail.
+let truthLayer = null;
+const truthTrails = {};
+function drawTruth2d(list) {
+  if (typeof map === "undefined" || !mapReady) return;
+  if (truthLayer) { map.removeLayer(truthLayer); truthLayer = null; }
+  const live = new Set(list.map(d => d.uid));
+  for (const k of Object.keys(truthTrails)) if (!live.has(k)) delete truthTrails[k];
+  if (!list.length || rp) return;
+  const g = L.layerGroup();
+  for (const d of list) {
+    const tr = truthTrails[d.uid] = (truthTrails[d.uid] || []).concat([[d.lat, d.lon]]).slice(-40);
+    if (tr.length > 1) L.polyline(tr, { color:"#f8fafc", weight:1.5, opacity:0.6, dashArray:"2 4", interactive:false }).addTo(g);
+    L.circleMarker([d.lat, d.lon], { radius:6, color:"#0f172a", weight:2, fillColor:"#f8fafc", fillOpacity:1 })
+      .bindTooltip(`${d.uid} · ${Math.round(d.agl)} m`, { permanent:true, direction:"left", offset:[-8,0], className:"mklabel trklabel" })
+      .bindPopup(`<b>${esc(d.name)}</b> (simulated truth: where it really is; not sent as CoT)<br>${d.lat.toFixed(6)}, ${d.lon.toFixed(6)}`
+        + `<br>${Math.round(d.agl)} m above ground (${Math.round(d.hae)} m HAE) · ${d.speed_mps.toFixed(0)} m/s`)
+      .addTo(g);
+  }
+  g.addTo(map);
+  truthLayer = g;
+}
+
+// Simulated drones the camera has taken down: a red cross for 20 s.
+let killLayer = null;
+function drawKills2d(kills) {
+  if (typeof map === "undefined" || !mapReady) return;
+  if (killLayer) { map.removeLayer(killLayer); killLayer = null; }
+  const now = Date.now() / 1000, recent = kills.filter(k => now - k.t < 20);
+  if (!recent.length || rp) return;
+  const g = L.layerGroup();
+  for (const k of recent)
+    L.marker([k.lat, k.lon], { icon:L.divIcon({ className:"", iconSize:[18,18], iconAnchor:[9,9],
+      html:`<svg width="18" height="18"><path d="M3 3 L15 15 M15 3 L3 15" stroke="#ef4444" stroke-width="3.5" stroke-linecap="round"/></svg>` }), zIndexOffset:1300 })
+      .bindTooltip(`${esc(k.uid)} down`, { permanent:true, direction:"right", offset:[10,0], className:"mklabel trklabel" }).addTo(g);
+  g.addTo(map);
+  killLayer = g;
+}
+
+// ---- Sim: a swarm of simulated drones through the live system (samples/sim_live.py),
+// until each is taken down by the camera or Stop is pressed. Truth comes from
+// the dashboard, never CoT.
+(function () {
+  const btn = document.getElementById("simBtn");
+  if (!btn) return;
+  let running = false;
+  const mmss = s => `${String(Math.floor(s / 60)).padStart(2, "0")}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
+  function show(st) {
+    running = !!st.running;
+    btn.disabled = false;
+    if (running) {
+      btn.textContent = `■ Stop sim · ${st.alive}/${st.drones} up · ${st.down} down · ${mmss(st.elapsed_s || 0)}`;
+      btn.title = "Stop the simulation (the SIM arrays are removed)" + (st.last ? " · " + st.last : "");
+    } else {
+      btn.textContent = "▶ Sim";
+      btn.title = "Fly a swarm of simulated drones on looping paths round the base, past SIM copies of every array, until the camera takes them down or you stop it."
+        + " Tracks and camera cues go out on the live outputs; truth drones do not."
+        + (st.last ? " · last run: " + st.last + (st.exit ? " (exit " + st.exit + ")" : "") : "");
+    }
+    drawTruth2d(running ? (st.truth || []) : []);
+    drawKills2d(st.kills || []);
+  }
+  async function poll() {
+    try { show(await (await fetch("/api/sim")).json()); } catch (e) { /* dashboard unreachable */ }
+  }
+  btn.addEventListener("click", async () => {
+    let body = null, url = "/api/sim/stop";
+    if (!running) {
+      let last = "10";
+      try { last = localStorage.getItem("simDrones") || last; } catch (e) {}
+      const ans = prompt("How many drones?", last);
+      if (ans === null) return;
+      const n = parseInt(ans, 10);
+      if (!(n >= 1 && n <= 200)) { alert("Enter a number of drones from 1 to 200."); return; }
+      try { localStorage.setItem("simDrones", String(n)); } catch (e) {}
+      body = JSON.stringify({ drones: n });
+      url = "/api/sim";
+    }
+    btn.disabled = true;
+    try {
+      const r = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body });
+      if (!r.ok && r.status !== 409) {
+        const j = await r.json().catch(() => ({}));
+        throw new Error(r.status === 404 ? "the dashboard needs a restart to load the sim (sudo systemctl restart s2m-dashboard)"
+          : (j.error || "the dashboard answered HTTP " + r.status));
+      }
+      show(await r.json());
+    } catch (e) {
+      btn.disabled = false;
+      alert("Sim: " + e.message);
+    }
+  });
+  poll();
+  setInterval(poll, 1000);
+})();
 </script>
 </body>
 </html>

@@ -22,10 +22,11 @@ ID_RE = re.compile(r"^\d{8}-\d{6}(?:-\d+)?$")
 
 class Recorder:
     def __init__(self, directory, get_tracks, get_cues, pre_s=15.0, post_s=15.0,
-                 period_s=0.5, keep=500, max_s=600.0):
+                 period_s=0.5, keep=500, max_s=600.0, get_extra=None):
         self.dir = directory
         self.get_tracks = get_tracks  # now -> [track]
         self.get_cues = get_cues      # () -> [cue]
+        self.get_extra = get_extra    # () -> dict merged into each frame (e.g. triage)
         self.pre_s, self.post_s, self.period_s = pre_s, post_s, period_s
         self.keep, self.max_s = keep, max_s
         self.ring = collections.deque()
@@ -101,6 +102,11 @@ class Recorder:
         except Exception:
             cues = []
         frame = {"t": round(now, 2), "tracks": self.get_tracks(now), "cues": cues}
+        if self.get_extra:
+            try:
+                frame.update(self.get_extra() or {})
+            except Exception:
+                pass
         self.ring.append(frame)
         while self.ring and self.ring[0]["t"] < now - self.pre_s:
             self.ring.popleft()

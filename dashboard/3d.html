@@ -1,0 +1,894 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>3D Search View</title>
+<script>window.CESIUM_BASE_URL = "/vendor/cesium/";</script>
+<link rel="stylesheet" href="/vendor/cesium/Widgets/widgets.css">
+<script src="/vendor/cesium/Cesium.js"></script>
+<style>
+  :root { --bg:#0f1419; --card:#1a2129; --line:#2a333d; --text:#e6e9ec; --muted:#8a96a3;
+          --accent:#3b82f6; --bearing:#f97316; --fix:#dc2626; }
+  * { box-sizing:border-box; }
+  html, body { margin:0; height:100%; background:var(--bg); color:var(--text);
+    font:14px/1.4 -apple-system, system-ui, sans-serif; overflow:hidden; }
+  #bar { position:absolute; z-index:10; top:10px; left:10px; right:10px; display:flex; flex-wrap:wrap;
+    align-items:center; gap:8px 12px; padding:8px 12px; background:rgba(26,33,41,.92);
+    border:1px solid var(--line); border-radius:10px; }
+  #bar b { font-size:15px; }
+  #bar a, #bar button, #bar select { font:inherit; color:var(--text); background:var(--card);
+    border:1px solid var(--line); border-radius:6px; padding:5px 10px; text-decoration:none; cursor:pointer; }
+  #state { color:var(--muted); font-size:13px; }
+  #bar button:disabled { opacity:.45; cursor:default; }
+  .legend { color:var(--muted); font-size:12px; display:flex; gap:10px; flex-wrap:wrap; align-items:center; }
+  .sw { display:inline-block; width:11px; height:11px; border-radius:50%; vertical-align:-1px; margin-right:4px; }
+  #cesium { position:absolute; inset:0; }
+  #err { display:none; position:absolute; z-index:11; top:80px; left:10px; right:10px; padding:12px;
+    background:#3a1616; border:1px solid #7f1d1d; border-radius:8px; }
+  .cesium-viewer-bottom { opacity:.6; }
+  #coord { display:none; position:absolute; z-index:12; padding:7px 10px; background:rgba(15,20,25,.94); color:#fff;
+    border:1px solid var(--line); border-radius:8px; font:13px/1.4 system-ui, sans-serif; cursor:pointer;
+    transform:translate(12px, -50%); white-space:nowrap; }
+  #coord b { font:600 14px ui-monospace, monospace; }
+  #coord .sub { color:var(--muted); font-size:12px; }
+  #orbit { display:none; color:#fff; background:var(--accent); border-radius:6px; padding:4px 8px; font-size:13px; }
+  #orbit button { margin-left:6px; padding:1px 7px; }
+  /* events panel + replay bar (as on the 2D map) */
+  #evPanel { display:none; position:absolute; z-index:10; top:70px; right:10px; bottom:84px; width:320px;
+    max-width:calc(100% - 20px); background:rgba(26,33,41,.95); border:1px solid var(--line); border-radius:10px;
+    flex-direction:column; overflow:hidden; }
+  #evPanel.open { display:flex; }
+  .evhead { display:flex; justify-content:space-between; align-items:center; padding:10px 12px;
+    border-bottom:1px solid var(--line); font-weight:600; }
+  .evhead button { background:none; border:0; color:var(--muted); cursor:pointer; font:inherit; }
+  #evList { overflow-y:auto; flex:1; }
+  .ev { padding:9px 12px; border-bottom:1px solid var(--line); cursor:pointer; font-size:13px; }
+  .ev:hover { background:rgba(59,130,246,.12); } .ev.sel { background:rgba(59,130,246,.22); }
+  .ev .t { font-weight:600; font-size:14px; } .ev .m { color:var(--muted); margin-top:2px; }
+  .badge { display:inline-block; font-size:11px; font-weight:600; padding:1px 6px; border-radius:4px; margin-left:6px; }
+  .badge.fix { background:#dc2626; color:#fff; } .badge.bearing { background:#f97316; color:#111; }
+  .badge.rec { background:#ef4444; color:#fff; }
+  .evempty { color:var(--muted); padding:14px 12px; font-size:13px; }
+  #replayBar { display:none; position:absolute; z-index:10; left:10px; right:10px; bottom:30px; padding:8px 12px;
+    background:rgba(26,33,41,.95); border:1px solid var(--line); border-radius:10px; align-items:center; gap:10px; flex-wrap:wrap; }
+  #replayBar.open { display:flex; }
+  #replayBar button, #replayBar select { font:inherit; color:var(--text); background:var(--card); border:1px solid var(--line);
+    border-radius:6px; padding:5px 12px; cursor:pointer; }
+  #replayBar button.primary { background:var(--accent); border-color:var(--accent); }
+  #rpSlider { flex:1; min-width:140px; accent-color:var(--accent); }
+  #rpTime { font:600 13px/1.2 ui-monospace, monospace; white-space:nowrap; }
+  #rpTitle { color:var(--muted); font-size:12px; width:100%; }
+  .rpbadge { background:#ef4444; color:#fff; font-weight:700; font-size:11px; padding:2px 7px; border-radius:4px; }
+</style>
+</head>
+<body>
+<div id="cesium"></div>
+<div id="bar">
+  <b>3D search view</b>
+  <a href="/" title="Back to the dashboard">← 2D dashboard</a>
+  <select id="imagery" title="Base imagery"><option value="esri">Satellite</option><option value="osm">OpenStreetMap</option></select>
+  <button id="fitDet" title="Fly to what is being detected right now" disabled>Go to live (0)</button>
+  <button id="fitAll" title="Fly to all arrays">All arrays</button>
+  <button id="evToggle" title="Recorded detection events: replay them in 3D">◷ Events</button>
+  <button id="simBtn" title="Run a simulated swarm">▶ Sim</button>
+  <span id="orbit">Orbiting the point you double-clicked: drag to rotate<button id="orbitOff" title="Stop orbiting (Esc)">✕</button></span>
+  <span class="legend">
+    <span><span class="sw" style="background:var(--bearing)"></span>one array: search volume + likely region</span>
+    <span><span class="sw" style="background:var(--fix)"></span>two+ arrays: fix ± error</span>
+    <span>double-click to orbit a point</span>
+  </span>
+  <span id="state">Loading…</span>
+  <select id="ground" title="Ground: buildings and trees from lidar (filled in as tiles arrive), or bare earth" disabled>
+    <option value="google" disabled>Streamed 3D: Google (online)</option>
+    <option value="osm">Buildings: OpenStreetMap (online, no trees)</option>
+    <option value="surface">Buildings &amp; trees (lidar)</option><option value="bare">Bare earth (lidar)</option></select>
+  <span id="terrainNote" style="color:var(--muted);font-size:12px">Terrain: flat (none loaded)</span>
+</div>
+<div id="err"></div>
+<div id="coord" title="Click to copy again"></div>
+<div id="evPanel">
+  <div class="evhead"><span>Detection events</span><button id="evClose" title="Close">✕</button></div>
+  <div id="evList"><div class="evempty">Loading…</div></div>
+</div>
+<div id="replayBar">
+  <span class="rpbadge">REPLAY</span>
+  <button class="primary" id="rpPlay" title="Play / pause">▶</button>
+  <button id="rpStop" title="Stop and go back to the live feed">■ Live</button>
+  <input type="range" id="rpSlider" min="0" max="1" step="0.1" value="0">
+  <span id="rpTime"></span>
+  <select id="rpSpeed" title="Playback speed"><option value="1">1×</option><option value="2">2×</option><option value="4">4×</option><option value="0.5">½×</option></select>
+  <div id="rpTitle"></div>
+</div>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+if (!window.Cesium) {
+  $("err").style.display = "block";
+  $("err").textContent = "CesiumJS is not installed on this dashboard. Run dashboard/tools/fetch_cesium.sh, then reload.";
+  throw new Error("no Cesium");
+}
+const C = Cesium;
+
+// ---- heights ----
+// s2m, the arrays and CoT give heights above the WGS84 ellipsoid (HAE).
+// With the site terrain loaded (/terrain, USGS 1 m lidar DEM converted to
+// ellipsoid heights by tools/build_terrain.py) everything is drawn at its true
+// HAE over the real ground. Without it the globe is the bare ellipsoid, about
+// GEOID_N (the geoid, roughly sea level: -26.7 m here) above the real ground,
+// so heights are shifted by -GEOID_N to sit roughly right.
+const GEOID_N = -26.7;
+let terrain = null;  // { west, south, east, north, nx, ny, scale, h: Int16Array }
+const disp = hae => terrain ? hae : hae - GEOID_N;
+/** Height (HAE) from a terrain grid, bilinear; GEOID_N (sea level) outside it. */
+function gridHae(t, lat, lon) {
+  if (!t || lat < t.south || lat > t.north || lon < t.west || lon > t.east) return GEOID_N;
+  const x = (lon - t.west) / (t.east - t.west) * (t.nx - 1), y = (t.north - lat) / (t.north - t.south) * (t.ny - 1);
+  const x0 = Math.min(Math.floor(x), t.nx - 2), y0 = Math.min(Math.floor(y), t.ny - 2), fx = x - x0, fy = y - y0;
+  const at = (c, r) => t.h[r * t.nx + c] * t.scale;
+  return at(x0, y0) * (1 - fx) * (1 - fy) + at(x0 + 1, y0) * fx * (1 - fy)
+       + at(x0, y0 + 1) * (1 - fx) * fy + at(x0 + 1, y0 + 1) * fx * fy;
+}
+/** Bare-earth ground height (HAE): what "above ground" is measured from. */
+const groundHae = (lat, lon) => gridHae(terrain, lat, lon);
+let surface = null;  // buildings and trees (tools/build_surface.py), same grid layout
+/** Display height of the ground under a point. */
+const ground = (lat, lon) => terrain ? groundHae(lat, lon) : 0;
+/** Height above ground, metres (above sea level, about the same here, without terrain). */
+const agl = (lat, lon, hae) => hae - groundHae(lat, lon);
+
+// ---- viewer ----
+const IMAGERY = {
+  esri: () => new Cesium.UrlTemplateImageryProvider({
+    url: "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+    maximumLevel: 19, credit: "Imagery © Esri" }),
+  osm: () => new Cesium.OpenStreetMapImageryProvider({ url: "https://tile.openstreetmap.org/" }),
+};
+const viewer = new Cesium.Viewer("cesium", {
+  baseLayer: new Cesium.ImageryLayer(IMAGERY.esri()),
+  terrainProvider: new Cesium.EllipsoidTerrainProvider(),
+  baseLayerPicker:false, geocoder:false, homeButton:false, sceneModePicker:false, navigationHelpButton:false,
+  animation:false, timeline:false, fullscreenButton:false, selectionIndicator:false, infoBox:true,
+  scene3DOnly:true, requestRenderMode:false,
+});
+viewer.scene.globe.enableLighting = false;
+viewer.scene.skyAtmosphere.show = true;
+// Site terrain: bare earth (site.*) and, while tools/build_surface.py works
+// through the lidar tiles, buildings and trees (surface.*). Each is one grid
+// fetched once and served to Cesium tile by tile; the view shows the surface
+// when chosen and available. Falls back to the flat ellipsoid with neither.
+async function fetchGrid(name) {
+  const r = await fetch(`/terrain/${name}.json`);
+  if (!r.ok) return null;
+  const hdr = await r.json();
+  const buf = await (await fetch(`/terrain/${name}.bin.gz?v=` + encodeURIComponent(hdr.built))).arrayBuffer();
+  if (buf.byteLength !== hdr.nx * hdr.ny * 2) { console.warn(`terrain ${name}: size mismatch`); return null; }
+  return { ...hdr, h: new Int16Array(buf) };
+}
+// OpenStreetMap buildings, streamed while online with no key: footprints from
+// the public Overpass API for the area in view, raised to their tagged height
+// (height, else building:levels x 3.2 m, else 6 m) from the lidar bare earth.
+// Fetched in 0.01 deg cells (about 1 km), one request at a time, only when
+// the camera is low enough to see buildings. No trees (OSM rarely maps them).
+const OSM_CELL = 0.01, OSM_MAX_ALT = 4000;
+// Public Overpass servers, tried in turn (the main one is often at capacity).
+const OVERPASS = ["https://overpass-api.de/api/interpreter", "https://maps.mail.ru/osm/tools/overpass/api/interpreter"];
+async function overpass(q) {
+  let last;
+  for (const url of OVERPASS) {
+    const ctl = new AbortController(), timer = setTimeout(() => ctl.abort(), 30000);
+    try {
+      const r = await fetch(url, { method:"POST", body:"data=" + encodeURIComponent(q), signal:ctl.signal,
+        headers:{ "Content-Type":"application/x-www-form-urlencoded" } });
+      if (!r.ok) throw new Error("HTTP " + r.status);
+      return await r.json();
+    } catch (e) { last = e.name === "AbortError" ? new Error("timed out") : e; }
+    finally { clearTimeout(timer); }
+  }
+  throw last;
+}
+const osmDs = new C.CustomDataSource("osm-buildings");
+viewer.dataSources.add(osmDs);
+osmDs.show = false;
+const osmCells = new Map(), osmIds = new Set(), osmQueue = [];
+let osmBusy = false, osmCount = 0;
+function bldHeight(t) {
+  const h = parseFloat(t.height);
+  if (h > 0) return [h, "tagged height"];
+  const lv = parseFloat(t["building:levels"]);
+  if (lv > 0) return [lv * 3.2, `${lv} levels`];
+  return [6, "height not mapped, 6 m assumed"];
+}
+function addBuilding(el) {
+  if (osmIds.has(el.id) || !el.geometry || el.geometry.length < 4) return;
+  osmIds.add(el.id);
+  const pts = el.geometry, t = el.tags || {};
+  const base = Math.min(...pts.map(p => ground(p.lat, p.lon)));
+  const [h, why] = bldHeight(t);
+  osmDs.entities.add({
+    name: t.name || `Building (${t.building})`,
+    description: `${esc(t.building)} · ${h.toFixed(1)} m (${why})<br>OpenStreetMap way ${el.id}`,
+    polygon: { hierarchy: C.Cartesian3.fromDegreesArray(pts.flatMap(p => [p.lon, p.lat])),
+      height: base, extrudedHeight: base + h, material: C.Color.fromCssColorString("#d6dde6").withAlpha(0.92),
+      outline: false },
+  });
+  osmCount++;
+}
+async function osmPump() {
+  if (osmBusy) return;
+  osmBusy = true;
+  while (osmQueue.length && $("ground").value === "osm") {
+    const key = osmQueue.shift(), [cx, cy] = key.split(",").map(Number);
+    const s = cy * OSM_CELL, w = cx * OSM_CELL, n = s + OSM_CELL, e = w + OSM_CELL;
+    const q = `[out:json][timeout:25];way["building"](${s},${w},${n},${e});out geom tags;`;
+    $("terrainNote").textContent = `Buildings: OpenStreetMap, loading… (${osmCount} so far)`;
+    try {
+      const j = await overpass(q);
+      for (const el of j.elements) if (el.type === "way") addBuilding(el);
+      osmCells.set(key, "done");
+    } catch (err) {
+      osmCells.delete(key);  // try again on the next camera move
+      $("terrainNote").textContent = `Buildings: OpenStreetMap unavailable (${err.message}); retrying when you move`;
+      await new Promise(res => setTimeout(res, 5000));
+      break;
+    }
+  }
+  osmBusy = false;
+  if ($("ground").value === "osm" && !osmQueue.length)
+    $("terrainNote").textContent = `Buildings: OpenStreetMap, ${osmCount} loaded (online, no trees)`;
+}
+function osmRequestView() {
+  if ($("ground").value !== "osm") return;
+  const cam = viewer.camera.positionCartographic;
+  if (cam.height - GEOID_N > OSM_MAX_ALT) {
+    $("terrainNote").textContent = `Buildings: OpenStreetMap, zoom in below ${OSM_MAX_ALT / 1000} km to load (${osmCount} loaded)`;
+    return;
+  }
+  const rect = viewer.camera.computeViewRectangle();
+  if (!rect) return;
+  const w = Math.floor(C.Math.toDegrees(rect.west) / OSM_CELL), e = Math.floor(C.Math.toDegrees(rect.east) / OSM_CELL);
+  const s = Math.floor(C.Math.toDegrees(rect.south) / OSM_CELL), n = Math.floor(C.Math.toDegrees(rect.north) / OSM_CELL);
+  // Nearest the middle of the view first, at most 30 cells per move (a tilted
+  // view reaches the horizon; far cells load when you get closer).
+  const mid = viewer.camera.pickEllipsoid(new C.Cartesian2(viewer.canvas.clientWidth / 2, viewer.canvas.clientHeight / 2));
+  const mc = mid ? C.Cartographic.fromCartesian(mid) : C.Rectangle.center(rect);
+  const mx = C.Math.toDegrees(mc.longitude) / OSM_CELL, my = C.Math.toDegrees(mc.latitude) / OSM_CELL;
+  const want = [];
+  for (let cx = Math.max(w, Math.floor(mx) - 6); cx <= Math.min(e, Math.floor(mx) + 6); cx++)
+    for (let cy = Math.max(s, Math.floor(my) - 6); cy <= Math.min(n, Math.floor(my) + 6); cy++)
+      want.push([Math.hypot(cx + 0.5 - mx, cy + 0.5 - my), `${cx},${cy}`]);
+  want.sort((a, b) => a[0] - b[0]);
+  for (const [, key] of want.slice(0, 30))
+    if (!osmCells.has(key)) { osmCells.set(key, "queued"); osmQueue.push(key); }
+  if (!osmQueue.length && !osmBusy)
+    $("terrainNote").textContent = `Buildings: OpenStreetMap, ${osmCount} loaded (online, no trees)`;
+  osmPump();
+}
+viewer.camera.moveEnd.addEventListener(osmRequestView);
+
+// Google Photorealistic 3D Tiles: buildings, trees and ground as one textured
+// mesh, streamed while online (google_maps_api_key in the dashboard's
+// settings.local.json). Its heights are WGS84 ellipsoidal, like ours. The
+// globe is hidden under it; the lidar bare earth still gives "above ground".
+let googleKey = null, googleTiles = null;
+async function showGoogle(on) {
+  if (on && !googleTiles) {
+    try {
+      googleTiles = await C.createGooglePhotorealistic3DTileset(googleKey, { showCreditsOnScreen:true });
+      googleTiles.tileFailed.addEventListener(e => console.warn("Google 3D tile failed:", e.message));
+      viewer.scene.primitives.add(googleTiles);
+    } catch (e) {
+      googleTiles = null;
+      $("ground").value = surface ? "surface" : "bare";
+      showTerrain();
+      $("terrainNote").textContent = "Google 3D tiles unavailable (" + e.message + "); showing lidar terrain";
+      return;
+    }
+  }
+  if (googleTiles) googleTiles.show = on;
+  viewer.scene.globe.show = !on;
+}
+function showTerrain() {
+  const mode = $("ground").value;
+  osmDs.show = mode === "osm";
+  showGoogle(mode === "google");
+  if (mode === "google") {
+    $("terrainNote").textContent = "Streamed 3D: Google photorealistic tiles (online)";
+    return;
+  }
+  // OSM buildings stand on the bare earth; lidar modes show their own grid.
+  const grid = mode === "surface" && surface ? surface : terrain;
+  if (!grid) return;
+  const tiling = new C.GeographicTilingScheme(), W = 65;
+  viewer.terrainProvider = new C.CustomHeightmapTerrainProvider({
+    width:W, height:W, tilingScheme:tiling,
+    credit:"Terrain: USGS 3DEP lidar (public domain)",
+    callback: (x, y, level) => {
+      const r = tiling.tileXYToRectangle(x, y, level), out = new Float32Array(W * W);
+      for (let j = 0; j < W; j++) {
+        const lat = C.Math.toDegrees(r.north - (r.north - r.south) * j / (W - 1));
+        for (let i = 0; i < W; i++) out[j * W + i] = gridHae(grid, lat, C.Math.toDegrees(r.west + (r.east - r.west) * i / (W - 1)));
+      }
+      return out;
+    },
+  });
+  viewer.scene.globe.depthTestAgainstTerrain = true;
+  $("terrainNote").textContent = grid === surface
+    ? `Terrain: buildings & trees, ${surface.tiles_done}/${surface.tiles_total} lidar tiles in (${surface.covered_pct}% of area)`
+    : "Terrain: USGS 1 m lidar, bare earth";
+  if (mode === "osm") osmRequestView();
+}
+async function loadTerrain() {
+  try { googleKey = (await (await fetch("/api/3d-config")).json()).google_maps_api_key; } catch (e) { googleKey = null; }
+  $("ground").querySelector('option[value="google"]').disabled = !googleKey;
+  try { terrain = await fetchGrid("site"); } catch (e) { terrain = null; }
+  if (terrain) { nodeSig = ""; cueSig = ""; if (rp) rp.shown = null; }  // redraw at true heights
+  try { surface = await fetchGrid("surface"); } catch (e) { surface = null; }
+  $("ground").querySelector('option[value="surface"]').disabled = !surface;
+  $("ground").disabled = false;
+  $("ground").value = googleKey ? "google" : surface ? "surface" : "osm";
+  showTerrain();
+}
+// New lidar tiles land every so often; pick them up.
+async function refreshSurface() {
+  try {
+    const r = await fetch("/terrain/surface.json");
+    if (!r.ok) return;
+    const hdr = await r.json();
+    if (surface && hdr.built === surface.built) return;
+    surface = await fetchGrid("surface");
+    $("ground").querySelector('option[value="surface"]').disabled = !surface;
+    if ($("ground").value === "surface") showTerrain();
+  } catch (e) {}
+}
+loadTerrain();
+setInterval(refreshSurface, 5 * 60 * 1000);
+
+$("ground").addEventListener("change", showTerrain);
+$("imagery").addEventListener("change", e => {
+  const layers = viewer.imageryLayers;
+  layers.removeAll();
+  layers.addImageryProvider(IMAGERY[e.target.value]());
+});
+
+const COLOR = { green:"#22c55e", yellow:"#eab308", red:"#ef4444", pending:"#64748b" };
+const AFFIL_COLOR = { friendly:"#3b82f6", hostile:"#ef4444", neutral:"#22c55e", unknown:"#eab308",
+  suspect:"#f59e0b", pending:"#9ca3af" };
+const BEARING = C.Color.fromCssColorString("#f97316"), FIX = C.Color.fromCssColorString("#dc2626");
+
+// SquareHead mark (same trace as the 2D map), as an image for billboards.
+const SQH_MARK = "M15 0L27 7.2L27 11.3L23.7 10.65L15 6.3Z M15 0L15 1.8L3.6 8.8L3 8.8L3 7.1Z"
+  + " M4.8 22.8L15 28.2L15 30L4.6 23.9Z M6 11.5L14.5 7.7L23.7 10.65L27 11.3L27 23L15 30L15 23L13 22.5L9 20.5L6 18.5Z"
+  + " M13 11.8L15 11.8L15 20.8L14 20.8L11 18L12 15Z";
+const svgUrl = svg => "data:image/svg+xml;charset=utf-8," + encodeURIComponent(svg);
+const sqhImg = c => svgUrl(`<svg xmlns="http://www.w3.org/2000/svg" width="34" height="34" viewBox="-2 -2 34 34">`
+  + `<path d="${SQH_MARK}" fill-rule="evenodd" fill="${c}" stroke="#fff" stroke-width="2.2" stroke-linejoin="round" paint-order="stroke"/></svg>`);
+const dotImg = c => svgUrl(`<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><circle cx="8" cy="8" r="6" fill="${c}" stroke="#fff" stroke-width="2"/></svg>`);
+const squareImg = c => svgUrl(`<svg xmlns="http://www.w3.org/2000/svg" width="15" height="15"><rect x="1.5" y="1.5" width="12" height="12" fill="${c}" stroke="#fff" stroke-width="1.5"/></svg>`);
+
+const labelStyle = (text, far = 6000) => ({
+  text, font:"600 12px system-ui, sans-serif", fillColor:C.Color.WHITE, showBackground:true,
+  backgroundColor:C.Color.fromCssColorString("rgba(15,20,25,.82)"), backgroundPadding:new C.Cartesian2(6, 3),
+  pixelOffset:new C.Cartesian2(14, 0), horizontalOrigin:C.HorizontalOrigin.LEFT,
+  verticalOrigin:C.VerticalOrigin.CENTER, distanceDisplayCondition:new C.DistanceDisplayCondition(0, far),
+  disableDepthTestDistance:Number.POSITIVE_INFINITY });
+
+// ---- nodes: devices and friendly CoT units ----
+const nodeDs = new C.CustomDataSource("nodes");
+viewer.dataSources.add(nodeDs);
+let devices = [], fitted = false;
+
+function distM(la1, lo1, la2, lo2) {
+  const R = 6371000, r = Math.PI / 180;
+  const a = Math.sin((la2-la1)*r/2)**2 + Math.cos(la1*r)*Math.cos(la2*r)*Math.sin((lo2-lo1)*r/2)**2;
+  return 2 * R * Math.asin(Math.sqrt(a));
+}
+const isSensor = d => d.group.toLowerCase().startsWith("sensor");
+
+function drawNodes(devs, tracks) {
+  // One-to-one CoT unit <-> device matching within 50 m, closest first (as on the 2D map).
+  const located = devs.filter(d => d.location), pairs = [];
+  for (const t of tracks) for (const d of located) {
+    const m = distM(t.lat, t.lon, d.location.lat, d.location.lon);
+    if (m <= 50) pairs.push([m, t, d]);
+  }
+  pairs.sort((a, b) => a[0] - b[0]);
+  const tDev = new Map(), covered = new Set();
+  for (const [, t, d] of pairs) if (!tDev.has(t) && !covered.has(d.ip)) { tDev.set(t, d); covered.add(d.ip); }
+
+  nodeDs.entities.suspendEvents();
+  nodeDs.entities.removeAll();
+  for (const d of located) {
+    if (covered.has(d.ip)) continue;
+    const c = COLOR[d.status] || COLOR.pending;
+    nodeDs.entities.add({ name:d.name, position:C.Cartesian3.fromDegrees(d.location.lon, d.location.lat, ground(d.location.lat, d.location.lon) + 2),
+      billboard:{ image: isSensor(d) ? sqhImg(c) : dotImg(c), width: isSensor(d) ? 26 : 14, height: isSensor(d) ? 26 : 14,
+        disableDepthTestDistance:Number.POSITIVE_INFINITY },
+      label: labelStyle(d.name, 2500), description:`${d.ip} · ${d.status}` });
+  }
+  for (const t of tracks) {
+    const d = tDev.get(t), sensor = d && isSensor(d);
+    const c = sensor ? (COLOR[d.status] || COLOR.pending) : (AFFIL_COLOR[t.affil] || "#eab308");
+    const g = ground(t.lat, t.lon), h = t.hae != null ? Math.max(disp(t.hae), g + 1) : g + 2;
+    nodeDs.entities.add({ name: d ? d.name : t.name, position:C.Cartesian3.fromDegrees(t.lon, t.lat, h),
+      billboard:{ image: sensor ? sqhImg(c) : t.dim === "ground" ? squareImg(c) : dotImg(c),
+        width: sensor ? 26 : 14, height: sensor ? 26 : 14, disableDepthTestDistance:Number.POSITIVE_INFINITY },
+      label: labelStyle(d ? d.name : t.name, 2500),
+      description:`${t.type} · ${t.affil} ${t.dim}` + (t.hae != null ? ` · ${Math.round(t.hae)} m HAE` : "") });
+  }
+  nodeDs.entities.resumeEvents();
+  if (!fitted && located.length) { fitted = true; fitAll(); }
+}
+
+function fitTo(points, minRadius) {
+  if (!points.length) return;
+  viewer.camera.lookAtTransform(C.Matrix4.IDENTITY);  // leave orbit mode before flying
+  document.getElementById("orbit").style.display = "none";
+  const sphere = C.BoundingSphere.fromPoints(points.map(p => C.Cartesian3.fromDegrees(p[1], p[0], p[2] || 0)));
+  sphere.radius = Math.max(sphere.radius, minRadius);
+  viewer.camera.flyToBoundingSphere(sphere, { duration:1.2,
+    offset:new C.HeadingPitchRange(0, C.Math.toRadians(-35), sphere.radius * 2.6) });
+}
+function fitAll() {
+  fitTo(devices.filter(d => d.location && isSensor(d)).map(d => [d.location.lat, d.location.lon, 0]), 300);
+}
+
+// ---- detections: s2m cues as 3D volumes ----
+const cueDs = new C.CustomDataSource("cues");
+viewer.dataSources.add(cueDs);
+let tubes = [], cues = [];
+
+// Translucent cone along a single-array bearing: apex at the array, axis on
+// the measured azimuth/elevation, elliptical cross-section +- sigma_multiplier
+// sigma in azimuth and elevation, out to the cue's end range (the arrays' max
+// range) with a spherical cap. Underground parts are hidden by the terrain.
+function conePrimitive(c, color) {
+  const r = c.ray, s = c.sources[0], R = r.end.range_m, M = 48, RINGS = 4;
+  const az0 = s.az_deg, el0 = s.el_deg;
+  const hA = Math.min(r.az_sigma_deg * r.sigma_multiplier, 89), hE = r.el_sigma_deg * r.sigma_multiplier;
+  const apex = C.Cartesian3.fromDegrees(s.sensor_lon, s.sensor_lat, disp(s.sensor_hae));
+  const enu = C.Transforms.eastNorthUpToFixedFrame(apex);
+  const vals = [];
+  const put = (azD, elD, rng) => {
+    const az = C.Math.toRadians(azD), el = C.Math.toRadians(Math.max(-89.9, Math.min(89.9, elD)));
+    const q = C.Matrix4.multiplyByPoint(enu, new C.Cartesian3(rng * Math.cos(el) * Math.sin(az),
+      rng * Math.cos(el) * Math.cos(az), rng * Math.sin(el)), new C.Cartesian3());
+    vals.push(q.x, q.y, q.z);
+  };
+  put(az0, el0, 0);   // 0: apex
+  put(az0, el0, R);   // 1: cap centre (on the bearing)
+  // Rings on the cap at angular fractions 1/RINGS .. 1; the last is the cone's rim.
+  for (let j = 1; j <= RINGS; j++) for (let k = 0; k < M; k++) {
+    const th = 2 * Math.PI * k / M, f = j / RINGS;
+    put(az0 + f * hA * Math.cos(th), el0 + f * hE * Math.sin(th), R);
+  }
+  const ring = (j, k) => 2 + (j - 1) * M + (k % M), idx = [];
+  for (let k = 0; k < M; k++) {
+    idx.push(0, ring(RINGS, k), ring(RINGS, k + 1));   // side
+    idx.push(1, ring(1, k + 1), ring(1, k));           // cap centre fan
+    for (let j = 1; j < RINGS; j++)                    // cap rings
+      idx.push(ring(j, k), ring(j, k + 1), ring(j + 1, k), ring(j, k + 1), ring(j + 1, k + 1), ring(j + 1, k));
+  }
+  const positions = new Float64Array(vals);
+  const geometry = new C.Geometry({
+    attributes: { position: new C.GeometryAttribute({ componentDatatype:C.ComponentDatatype.DOUBLE,
+      componentsPerAttribute:3, values:positions }) },
+    indices: new Uint16Array(idx), primitiveType: C.PrimitiveType.TRIANGLES,
+    boundingSphere: C.BoundingSphere.fromVertices(positions),
+  });
+  C.GeometryPipeline.computeNormal(geometry);
+  return new C.Primitive({
+    geometryInstances: new C.GeometryInstance({ geometry,
+      attributes:{ color:C.ColorGeometryInstanceAttribute.fromColor(color.withAlpha(0.18)) } }),
+    appearance: new C.PerInstanceColorAppearance({ translucent:true, closed:false }),
+    asynchronous:false,
+  });
+}
+
+// Likely region: an ellipsoid round the point, 1 sigma horizontal by 1 sigma vertical.
+function blob(lat, lon, hae, horiz, vert, color, alpha, name, desc) {
+  const pos = C.Cartesian3.fromDegrees(lon, lat, disp(hae));
+  cueDs.entities.add({ name, description:desc, position:pos,
+    orientation: C.Transforms.headingPitchRollQuaternion(pos, new C.HeadingPitchRoll(0, 0, 0)),
+    ellipsoid:{ radii:new C.Cartesian3(Math.max(horiz, 3), Math.max(horiz, 3), Math.max(vert, 3)),
+      material: color.withAlpha(alpha), outline:false } });
+}
+function stem(lat, lon, hae, color) {
+  cueDs.entities.add({ polyline:{ positions:C.Cartesian3.fromDegreesArrayHeights([lon, lat, ground(lat, lon), lon, lat, disp(hae)]),
+    width:1.5, material:new C.PolylineDashMaterialProperty({ color:color.withAlpha(0.8), dashLength:10 }) } });
+}
+function line(a, b, color, width = 2) {
+  cueDs.entities.add({ polyline:{ positions:C.Cartesian3.fromDegreesArrayHeights([...a, ...b]), width,
+    material:color.withAlpha(0.85) } });
+}
+
+// ---- camera triage: POI boxes, the sim camera (slews from the triage CoT) ----
+const CAMC = C.Color.fromCssColorString("#06b6d4"), POIC = C.Color.fromCssColorString("#a855f7");
+const camDs = new C.CustomDataSource("camera"), poiDs = new C.CustomDataSource("poi");
+viewer.dataSources.add(camDs); viewer.dataSources.add(poiDs);
+let priorityTrack = null, poiSig = "";
+function drawPois(list) {
+  const sig = JSON.stringify([list, !!terrain]);
+  if (sig === poiSig) return;
+  poiSig = sig;
+  poiDs.entities.removeAll();
+  for (const p of list) {
+    const [[s, w], [n, e]] = p.bounds, g = ground((s + n) / 2, (w + e) / 2);
+    poiDs.entities.add({ name:p.name, description:"POI box: detections nearest it get the camera",
+      rectangle:{ coordinates:C.Rectangle.fromDegrees(w, s, e, n), height:g, extrudedHeight:g + 150,
+        material:POIC.withAlpha(0.07), outline:true, outlineColor:POIC.withAlpha(0.8) },
+      position:C.Cartesian3.fromDegrees((w + e) / 2, (s + n) / 2, g + 150), label:labelStyle(p.name, 15000) });
+  }
+}
+function drawCamera(cam, tri) {
+  camDs.entities.removeAll();
+  if (!cam || !cam.camera) return;
+  const c = cam.camera, h = disp(c.hae), pos = C.Cartesian3.fromDegrees(c.lon, c.lat, h);
+  const t = tri && tri.target;
+  const desc = `simulated camera, slews from the triage CoT (${cam.listen}, ${cam.cues_received} received)<br>`
+    + `pan ${cam.pan_deg.toFixed(1)}°, tilt ${cam.tilt_deg.toFixed(1)}° · ${cam.state}`
+    + (t ? `<br>target ${esc(t.track)} (${t.kind}${t.poi ? `, ${t.dist_m} m from ${esc(t.poi)}` : ""})` : "")
+    + (tri && tri.reason ? `<br>triage: ${esc(tri.reason)}` : "");
+  camDs.entities.add({ name:c.name, description:desc, position:pos,
+    billboard:{ image:svgUrl(`<svg xmlns="http://www.w3.org/2000/svg" width="26" height="26"><rect x="4" y="7" width="18" height="13" rx="2" fill="#06b6d4" stroke="#fff" stroke-width="1.5"/><circle cx="13" cy="13.5" r="3.5" fill="#0f1419"/></svg>`),
+      width:26, height:26, disableDepthTestDistance:Number.POSITIVE_INFINITY },
+    label:labelStyle(`${c.name} · pan ${cam.pan_deg.toFixed(0)}° tilt ${cam.tilt_deg.toFixed(0)}° · ${cam.locked ? "LOCKED on " + cam.locked.name + (cam.takedown_s ? " · lasing " + Math.min(cam.locked.for_s, cam.takedown_s).toFixed(1) + "/" + cam.takedown_s + " s" : "") : cam.state}`, 20000) });
+  camDs.entities.add({ polyline:{ positions:C.Cartesian3.fromDegreesArrayHeights([c.lon, c.lat, ground(c.lat, c.lon), c.lon, c.lat, h]),
+    width:2, material:CAMC.withAlpha(0.8) } });
+  // Where it actually points: along pan/tilt, out to the locked drone or the
+  // cue's range. Green once it has identified the drone and locked on.
+  const lk = cam.locked, beam = lk ? C.Color.fromCssColorString("#22c55e") : CAMC;
+  const len = lk ? lk.range_m : cam.cue ? cam.cue.range_m : 300, pr = C.Math.toRadians(cam.pan_deg), tr = C.Math.toRadians(cam.tilt_deg);
+  const enu = C.Transforms.eastNorthUpToFixedFrame(pos);
+  const end = C.Matrix4.multiplyByPoint(enu, new C.Cartesian3(len * Math.cos(tr) * Math.sin(pr), len * Math.cos(tr) * Math.cos(pr), len * Math.sin(tr)), new C.Cartesian3());
+  camDs.entities.add({ polyline:{ positions:[pos, end], width: lk ? 4 : 3, material:beam } });
+}
+
+function drawCues(list) {
+  for (const p of tubes) viewer.scene.primitives.remove(p);
+  tubes = [];
+  cueDs.entities.suspendEvents();
+  cueDs.entities.removeAll();
+  for (const c of list) {
+    const name = (c.track === priorityTrack ? "★ " : "") + c.track.replace(/^s2m-/, "SQH ");
+    const nodes = c.sources.map(s => s.node).join(", ");
+    if (c.kind === "bearing" && c.ray && c.sources.length) {
+      const r = c.ray, s = c.sources[0], a = r.aim, est = r.range_source === "estimate";
+      tubes.push(viewer.scene.primitives.add(conePrimitive(c, BEARING)));
+      line([s.sensor_lon, s.sensor_lat, disp(s.sensor_hae)], [r.end.lon, r.end.lat, disp(r.end.hae)], BEARING, 1.5);
+      const desc = `${s.node}: az ${s.az_deg.toFixed(1)}°, el ${s.el_deg.toFixed(1)}°<br>`
+        + `search cone ±${(r.az_sigma_deg * r.sigma_multiplier).toFixed(1)}° az, ±${(r.el_sigma_deg * r.sigma_multiplier).toFixed(1)}° el`
+        + ` (${r.sigma_multiplier}σ), out to ${Math.round(r.end.range_m)} m<br>`
+        + `point at ${Math.round(a.range_m)} m ${est ? "from the array's range model" : "<b>assumed</b> (range unknown)"}`
+        + `, ${Math.round(agl(a.lat, a.lon, a.hae))} m above ground (${Math.round(a.hae)} m HAE)`;
+      stem(a.lat, a.lon, a.hae, BEARING);
+      cueDs.entities.add({ name, description:desc, position:C.Cartesian3.fromDegrees(a.lon, a.lat, disp(a.hae)),
+        point:{ pixelSize:8, color:BEARING, outlineColor:C.Color.WHITE, outlineWidth:2, disableDepthTestDistance:Number.POSITIVE_INFINITY },
+        label: labelStyle(`${name} · ${Math.round(agl(a.lat, a.lon, a.hae))} m AGL${est ? "" : " (range?)"}`, 20000) });
+    } else if (c.kind === "fix" && c.fix) {
+      const f = c.fix;
+      for (const s of c.sources) line([s.sensor_lon, s.sensor_lat, disp(s.sensor_hae)], [f.lon, f.lat, disp(f.hae)], FIX, 1.5);
+      const desc = `fix from ${nodes}<br>±${Math.round(f.err_m)} m horizontal, height ${Math.round(agl(f.lat, f.lon, f.hae))} ±${Math.round(f.vert_err_m)} m above ground`
+        + (f.speed_mps != null ? `<br>course ${Math.round(f.course_deg)}°, ${(f.speed_mps * 1.94384).toFixed(0)} kn` : "");
+      blob(f.lat, f.lon, f.hae, f.err_m, f.vert_err_m, FIX, 0.4, name, desc);
+      stem(f.lat, f.lon, f.hae, FIX);
+      cueDs.entities.add({ name, description:desc, position:C.Cartesian3.fromDegrees(f.lon, f.lat, disp(f.hae)),
+        point:{ pixelSize:9, color:FIX, outlineColor:C.Color.WHITE, outlineWidth:2, disableDepthTestDistance:Number.POSITIVE_INFINITY },
+        label: labelStyle(`${name} · ${Math.round(agl(f.lat, f.lon, f.hae))} ±${Math.round(f.vert_err_m)} m AGL`, 20000) });
+    }
+  }
+  cueDs.entities.resumeEvents();
+}
+
+function fitDetections() {
+  const pts = [];
+  for (const c of cues) {
+    for (const s of c.sources) pts.push([s.sensor_lat, s.sensor_lon, disp(s.sensor_hae)]);
+    if (c.fix) pts.push([c.fix.lat, c.fix.lon, disp(c.fix.hae)]);
+    if (c.ray) pts.push([c.ray.end.lat, c.ray.end.lon, disp(c.ray.end.hae)]);
+  }
+  if (pts.length) fitTo(pts, 150);
+}
+$("fitDet").addEventListener("click", fitDetections);
+$("fitAll").addEventListener("click", fitAll);
+
+// ---- right-click (long-press on touch): coordinates of the point, copied ----
+// A right-drag still zooms; only a click without movement shows coordinates.
+// Copy text to the clipboard. navigator.clipboard needs HTTPS or localhost;
+// the dashboard is plain HTTP on the LAN, so fall back to execCommand.
+function copyText(text) {
+  if (navigator.clipboard && window.isSecureContext)
+    return navigator.clipboard.writeText(text).then(() => true, () => copyFallback(text));
+  return Promise.resolve(copyFallback(text));
+}
+function copyFallback(text) {
+  const ta = document.createElement("textarea");
+  ta.value = text; ta.setAttribute("readonly", ""); ta.style.position = "fixed"; ta.style.opacity = "0";
+  document.body.appendChild(ta); ta.select();
+  let ok = false;
+  try { ok = document.execCommand("copy"); } catch (e) {}
+  ta.remove();
+  return ok;
+}
+let coordTimer = null;
+function pickPoint(pos) {
+  const scene = viewer.scene;
+  let p = null;
+  if (scene.pickPositionSupported) { try { p = scene.pickPosition(pos); } catch (e) { p = null; } }
+  if (!p && scene.globe.show) p = scene.globe.pick(viewer.camera.getPickRay(pos), scene);
+  if (!p) p = viewer.camera.pickEllipsoid(pos, scene.globe.ellipsoid);
+  return p;
+}
+async function showCoord(pos) {
+  const p = pickPoint(pos);
+  if (!p) return;
+  const c = C.Cartographic.fromCartesian(p);
+  const lat = C.Math.toDegrees(c.latitude), lon = C.Math.toDegrees(c.longitude), h = c.height;
+  const text = `${lat.toFixed(6)}, ${lon.toFixed(6)}`;
+  const ok = await copyText(text);
+  const box = $("coord");
+  const above = terrain ? `${Math.max(0, h - groundHae(lat, lon)).toFixed(1)} m above bare earth · ` : "";
+  box.innerHTML = `<b>${text}</b> <span class="sub">${ok ? "copied ✓" : "click to copy"}</span>`
+    + `<br><span class="sub">${above}${h.toFixed(1)} m HAE</span>`;
+  box.dataset.c = text;
+  box.style.left = pos.x + "px"; box.style.top = pos.y + "px"; box.style.display = "block";
+  clearTimeout(coordTimer);
+  coordTimer = setTimeout(() => { box.style.display = "none"; }, 8000);
+}
+viewer.screenSpaceEventHandler.setInputAction(e => showCoord(e.position), C.ScreenSpaceEventType.RIGHT_CLICK);
+// Long-press on touch screens.
+let pressTimer = null;
+viewer.canvas.addEventListener("touchstart", e => {
+  if (e.touches.length !== 1) return;
+  const r = viewer.canvas.getBoundingClientRect(), t = e.touches[0];
+  const pos = new C.Cartesian2(t.clientX - r.left, t.clientY - r.top);
+  pressTimer = setTimeout(() => showCoord(pos), 600);
+}, { passive:true });
+for (const ev of ["touchend", "touchmove", "touchcancel"]) viewer.canvas.addEventListener(ev, () => clearTimeout(pressTimer), { passive:true });
+viewer.canvas.addEventListener("contextmenu", e => e.preventDefault());  // no browser menu over the map
+$("coord").addEventListener("click", () => copyText($("coord").dataset.c).then(ok => {
+  $("coord").querySelector(".sub").textContent = ok ? "copied ✓" : "copy failed";
+}));
+
+// ---- orbit: double-click a point, then drag to rotate the camera round it ----
+// Cesium's default double-click (track an entity) is replaced. The camera is
+// locked onto the point with lookAt, so a left-drag rotates round it and the
+// wheel zooms towards it; Esc or the ✕ releases it.
+viewer.screenSpaceEventHandler.removeInputAction(C.ScreenSpaceEventType.LEFT_DOUBLE_CLICK);
+viewer.screenSpaceEventHandler.setInputAction(e => {
+  const scene = viewer.scene;
+  let target = null;
+  const picked = scene.pick(e.position);
+  if (picked && picked.id && picked.id.position) target = picked.id.position.getValue(viewer.clock.currentTime);
+  if (!target && scene.pickPositionSupported) {
+    try { target = scene.pickPosition(e.position); } catch (err) { target = null; }
+  }
+  if (!target) target = viewer.camera.pickEllipsoid(e.position, scene.globe.ellipsoid);
+  if (!target) return;
+  const cam = viewer.camera;
+  const range = Math.max(C.Cartesian3.distance(cam.positionWC, target), 30);
+  cam.lookAt(target, new C.HeadingPitchRange(cam.heading, Math.min(cam.pitch, C.Math.toRadians(-5)), range));
+  $("orbit").style.display = "inline-block";
+}, C.ScreenSpaceEventType.LEFT_DOUBLE_CLICK);
+function orbitOff() {
+  viewer.camera.lookAtTransform(C.Matrix4.IDENTITY);
+  $("orbit").style.display = "none";
+}
+$("orbitOff").addEventListener("click", orbitOff);
+document.addEventListener("keydown", e => { if (e.key === "Escape") orbitOff(); });
+
+// ---- detection events: list and replay (same recordings as the 2D map) ----
+let rp = null, rpTimer = null, evList = [];
+const hhmmss = t => new Date(t * 1000).toLocaleTimeString([], { hour12:false });
+const esc = s => String(s).replace(/[&<>"']/g, c => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;" }[c]));
+function rpFrame() {
+  const f = rp.frames;
+  let lo = 0, hi = f.length - 1;
+  while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (f[mid].t <= rp.t) lo = mid; else hi = mid - 1; }
+  return f[lo];
+}
+function rpShow() {
+  const f = rpFrame(), m = rp.meta;
+  if (rp.shown !== f) {
+    rp.shown = f;
+    priorityTrack = f.triage && f.triage.target ? f.triage.target.track : null;
+    drawNodes(devices, f.tracks); cues = f.cues; drawCues(f.cues); drawCamera(f.simcam || null, f.triage || null);
+  }
+  $("rpSlider").value = rp.t - m.start;
+  const rel = rp.t - m.detect_start;
+  $("rpTime").textContent = `${hhmmss(rp.t)} · ` + (rel < 0 ? `${(-rel).toFixed(1)} s before detection`
+    : rp.t <= m.detect_end ? `detection +${rel.toFixed(1)} s` : `${(rp.t - m.detect_end).toFixed(1)} s after detection`);
+  $("rpPlay").textContent = rp.playing ? "❚❚" : "▶";
+  $("state").textContent = `Replay · ${f.cues.length} detection${f.cues.length === 1 ? "" : "s"}`;
+}
+function rpPlay(on) {
+  if (!rp) return;
+  if (on && rp.t >= rp.meta.end) rp.t = rp.meta.start;
+  rp.playing = on;
+  clearInterval(rpTimer);
+  if (on) rpTimer = setInterval(() => {
+    rp.t = Math.min(rp.meta.end, rp.t + 0.1 * rp.speed);
+    if (rp.t >= rp.meta.end) rpPlay(false);
+    rpShow();
+  }, 100);
+  rpShow();
+}
+async function rpStart(id) {
+  let ev;
+  try {
+    const r = await fetch("/api/events/" + encodeURIComponent(id));
+    if (!r.ok) throw new Error((await r.json()).error || r.status);
+    ev = await r.json();
+  } catch (e) { alert("Could not load event: " + e.message); return; }
+  if (!ev.frames.length) return;
+  clearInterval(rpTimer);
+  rp = { meta:ev.meta, frames:ev.frames, t:ev.meta.start, playing:false, speed:+$("rpSpeed").value, shown:null };
+  $("rpSlider").max = ev.meta.end - ev.meta.start;
+  const m = ev.meta;
+  $("rpTitle").textContent = `Event ${hhmmss(m.start)}–${hhmmss(m.end)} · ${m.nodes.join(", ") || "no arrays"} · `
+    + m.tracks.map(t => t.replace(/^s2m-/, "SQH ")).join(", ") + (m.recording ? " · still recording (snapshot so far)" : "");
+  $("replayBar").classList.add("open");
+  evRender();
+  cues = ev.frames.flatMap(f => f.cues);
+  fitDetections();
+  rpPlay(true);
+}
+function rpStop() {
+  clearInterval(rpTimer);
+  rp = null;
+  $("replayBar").classList.remove("open");
+  nodeSig = ""; cueSig = "";
+  evRender();
+  tick();
+}
+function evRender() {
+  const sel = rp && rp.meta.id;
+  $("evList").innerHTML = evList.length ? evList.map(m => {
+    const kinds = m.kinds.map(k => `<span class="badge ${esc(k)}">${k === "fix" ? "fix" : "bearing"}</span>`).join("");
+    const day = new Date(m.start * 1000).toLocaleDateString([], { month:"short", day:"numeric" });
+    return `<div class="ev${m.id === sel ? " sel" : ""}" data-ev="${esc(m.id)}">
+      <div class="t">${day} ${hhmmss(m.detect_start)}${kinds}${m.recording ? '<span class="badge rec">REC</span>' : ""}</div>
+      <div class="m">${Math.round(m.detect_end - m.detect_start)} s detected · ${m.tracks.length} track${m.tracks.length === 1 ? "" : "s"} · ${esc(m.nodes.join(", ") || "?")}</div>
+    </div>`;
+  }).join("") : `<div class="evempty">No detection events yet. Each one is recorded from 15 s before a detection to 15 s after it ends.</div>`;
+}
+async function evRefresh() {
+  if (!$("evPanel").classList.contains("open")) return;
+  try { evList = await (await fetch("/api/events")).json(); } catch (e) { return; }
+  evRender();
+}
+$("evToggle").addEventListener("click", () => { $("evPanel").classList.toggle("open"); evRefresh(); });
+$("evClose").addEventListener("click", () => $("evPanel").classList.remove("open"));
+$("evList").addEventListener("click", e => { const el = e.target.closest("[data-ev]"); if (el) rpStart(el.dataset.ev); });
+$("rpPlay").addEventListener("click", () => rpPlay(!rp.playing));
+$("rpStop").addEventListener("click", rpStop);
+$("rpSlider").addEventListener("input", e => { if (!rp) return; rp.t = rp.meta.start + +e.target.value; rpShow(); });
+$("rpSpeed").addEventListener("change", e => { if (rp) rp.speed = +e.target.value; });
+setInterval(evRefresh, 5000);
+
+// ---- polling ----
+let cueSig = "", nodeSig = "";
+async function tick() {
+  try {
+    const [st, tr, cu] = await Promise.all([
+      fetch("/api/status").then(r => r.json()),
+      fetch("/api/tracks").then(r => r.json()).catch(() => []),
+      fetch("/api/s2m/cues").then(r => r.ok ? r.json() : []).catch(() => []),
+    ]);
+    devices = st;
+    if (rp) return;  // a replay drives the nodes and detections
+    try {
+      const [tri, cam, pois] = await Promise.all(["/api/triage", "/api/camera", "/api/poi"].map(u => fetch(u).then(r => r.json())));
+      const pt = tri.target ? tri.target.track : null;
+      if (pt !== priorityTrack) { priorityTrack = pt; cueSig = ""; }
+      drawCamera(cam, tri); drawPois(pois);
+    } catch (e) {}
+    const ns = JSON.stringify([st.map(d => [d.ip, d.status, d.location]), tr]);
+    if (ns !== nodeSig) { nodeSig = ns; drawNodes(st, tr); }
+    cues = cu;
+    const cs = JSON.stringify(cu.map(c => [c.uid, c.time]));
+    if (cs !== cueSig) { cueSig = cs; drawCues(cu); }
+    $("fitDet").disabled = !cu.length;
+    $("fitDet").textContent = `Go to live (${cu.length})`;
+    $("fitDet").title = cu.length ? "Fly to what is being detected right now" : "Nothing is being detected right now; use ◷ Events to replay past ones";
+    $("state").textContent = cu.length
+      ? `${cu.length} detection${cu.length > 1 ? "s" : ""} live`
+      : "No detections right now";
+  } catch (e) {
+    $("state").textContent = "Dashboard not reachable";
+  }
+}
+tick();
+setInterval(tick, 1000);
+
+// Simulated truth drones in 3D: white points at their real height, with a line to the ground.
+const truthDs = new C.CustomDataSource("truth");
+viewer.dataSources.add(truthDs);
+function drawTruth3d(list) {
+  truthDs.entities.removeAll();
+  if (rp) return;
+  for (const d of list) {
+    const h = disp(d.hae);
+    truthDs.entities.add({ name:d.name, description:`simulated truth (not sent as CoT)<br>${Math.round(d.agl)} m above ground · ${d.speed_mps.toFixed(0)} m/s`,
+      position:C.Cartesian3.fromDegrees(d.lon, d.lat, h),
+      point:{ pixelSize:10, color:C.Color.WHITE, outlineColor:C.Color.fromCssColorString("#0f172a"), outlineWidth:2,
+        disableDepthTestDistance:Number.POSITIVE_INFINITY },
+      label:labelStyle(`${d.uid} · ${Math.round(d.agl)} m`, 15000) });
+    truthDs.entities.add({ polyline:{ positions:C.Cartesian3.fromDegreesArrayHeights([d.lon, d.lat, ground(d.lat, d.lon), d.lon, d.lat, h]),
+      width:1, material:C.Color.WHITE.withAlpha(0.5) } });
+  }
+}
+
+// Simulated drones the camera has taken down: a red cross for 20 s.
+const killDs = new C.CustomDataSource("kills");
+viewer.dataSources.add(killDs);
+function drawKills3d(kills) {
+  killDs.entities.removeAll();
+  const now = Date.now() / 1000;
+  if (rp) return;
+  for (const k of kills.filter(k => now - k.t < 20))
+    killDs.entities.add({ name:`${k.uid} down`, position:C.Cartesian3.fromDegrees(k.lon, k.lat, disp(k.hae)),
+      billboard:{ image:svgUrl(`<svg xmlns="http://www.w3.org/2000/svg" width="22" height="22"><path d="M4 4 L18 18 M18 4 L4 18" stroke="#ef4444" stroke-width="4" stroke-linecap="round"/></svg>`),
+        width:22, height:22, disableDepthTestDistance:Number.POSITIVE_INFINITY },
+      label:labelStyle(`${k.uid} down`, 15000) });
+}
+
+// ---- Sim: a swarm of simulated drones through the live system (samples/sim_live.py),
+// until each is taken down by the camera or Stop is pressed. Truth comes from
+// the dashboard, never CoT.
+(function () {
+  const btn = document.getElementById("simBtn");
+  if (!btn) return;
+  let running = false;
+  const mmss = s => `${String(Math.floor(s / 60)).padStart(2, "0")}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
+  function show(st) {
+    running = !!st.running;
+    btn.disabled = false;
+    if (running) {
+      btn.textContent = `■ Stop sim · ${st.alive}/${st.drones} up · ${st.down} down · ${mmss(st.elapsed_s || 0)}`;
+      btn.title = "Stop the simulation (the SIM arrays are removed)" + (st.last ? " · " + st.last : "");
+    } else {
+      btn.textContent = "▶ Sim";
+      btn.title = "Fly a swarm of simulated drones on looping paths round the base, past SIM copies of every array, until the camera takes them down or you stop it."
+        + " Tracks and camera cues go out on the live outputs; truth drones do not."
+        + (st.last ? " · last run: " + st.last + (st.exit ? " (exit " + st.exit + ")" : "") : "");
+    }
+    drawTruth3d(running ? (st.truth || []) : []);
+    drawKills3d(st.kills || []);
+  }
+  async function poll() {
+    try { show(await (await fetch("/api/sim")).json()); } catch (e) { /* dashboard unreachable */ }
+  }
+  btn.addEventListener("click", async () => {
+    let body = null, url = "/api/sim/stop";
+    if (!running) {
+      let last = "10";
+      try { last = localStorage.getItem("simDrones") || last; } catch (e) {}
+      const ans = prompt("How many drones?", last);
+      if (ans === null) return;
+      const n = parseInt(ans, 10);
+      if (!(n >= 1 && n <= 200)) { alert("Enter a number of drones from 1 to 200."); return; }
+      try { localStorage.setItem("simDrones", String(n)); } catch (e) {}
+      body = JSON.stringify({ drones: n });
+      url = "/api/sim";
+    }
+    btn.disabled = true;
+    try {
+      const r = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body });
+      if (!r.ok && r.status !== 409) {
+        const j = await r.json().catch(() => ({}));
+        throw new Error(r.status === 404 ? "the dashboard needs a restart to load the sim (sudo systemctl restart s2m-dashboard)"
+          : (j.error || "the dashboard answered HTTP " + r.status));
+      }
+      show(await r.json());
+    } catch (e) {
+      btn.disabled = false;
+      alert("Sim: " + e.message);
+    }
+  });
+  poll();
+  setInterval(poll, 1000);
+})();
+</script>
+</body>
+</html>

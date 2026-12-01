@@ -9,3 +9,11 @@ nodes.json.tmp
 dashboard/overlays.json
 /captures
 dashboard/events/
+dashboard/vendor/cesium/
+dashboard/terrain/
+dashboard/tools/.venv-terrain/
+dashboard/settings.local.json
+dashboard/poi.json
+dashboard/outputs.json
+dashboard/lobs_sent.json
+__pycache__/

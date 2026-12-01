@@ -172,3 +172,19 @@ This copy of the dashboard lives inside the S2M project. The **S2M** tab manages
 On the Map tab, **◷ Events** opens the list (an event still recording shows REC). Click one to replay it: play/pause, a time scrubber that shows time before, during or after the detection, speed ½× to 4×, and **■ Live** to go back to the live feed. While replaying, the map's detections and CoT units come from the recording; device status stays live.
 
 Settings (environment): `EVENTS_DIR`, `EVENTS_KEEP` (500), `EVENT_PRE_S` (15), `EVENT_POST_S` (15). API: `GET /api/events` (list), `GET /api/events/{id}` (frames).
+
+## 3D search view (`/3d`)
+
+`3d.html`, CesiumJS from `vendor/cesium` (not in git; `tools/fetch_cesium.sh` fetches it, `install.sh` runs it). Tilt and rotate with the mouse (right-drag or ctrl-drag to tilt). A single-array detection shows its search cone: apex at the array, centred on the measured azimuth and elevation, +- `sigma_multiplier` sigma of each (s2m's cue), out to the arrays' max range. The point on it (assumed range, as the range is unknown) has a stem to the ground; there is no error blob. On the 2D map the same cone is a wedge from the array, with no error circle. A fix is an ellipsoid sized by its errors, with lines to the arrays. Arrays and CoT units are shown as on the 2D map.
+
+Heights: everything arrives as HAE. With no terrain loaded the globe surface is the ellipsoid, so the page draws HAE minus `GEOID_N` (-26.5 m, the approximate EGM96 geoid height here), i.e. about height above sea level. Set `GEOID_N` for another site. DTED terrain is not loaded yet.
+
+## CoT outputs (S2M tab)
+
+The **Outputs** list on the S2M tab decides where CoT goes; it is stored in `outputs.json` (not in git) and changes apply at once. Each output has:
+
+- **Content**: *Camera cue* (only the triaged target: one `b-m-p-s-p-i` point the camera should look at, or a delete when the target goes) or *All detections* (every s2m track, exactly as s2m writes it).
+- **Transport**: UDP unicast, UDP multicast (with TTL), UDP broadcast, or TCP (the dashboard connects as a client and reconnects every 5 s while the peer is down).
+- **Host** and **port**.
+
+s2m's own `[cot]` points at the dashboard's local relay (`127.0.0.1:6971`, `S2M_COT_RELAY_PORT`), and the dashboard forwards it to the *All detections* outputs. Each output has its own queue and thread, so an unreachable destination does not delay the others; its row shows messages sent, drops and the last error. On first run the list is seeded from `camera.cot` in `settings.local.json` and s2m's old multicast (239.2.3.1:6969). The sim camera listens on `127.0.0.1:18999`.

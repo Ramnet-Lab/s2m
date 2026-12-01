@@ -10,6 +10,7 @@ mod output;
 mod range;
 mod registry;
 mod squarehead;
+mod terrain;
 mod translate;
 
 use anyhow::Result;
@@ -49,6 +50,8 @@ async fn main() -> Result<()> {
         .init();
     let args = Args::parse();
     let mut cfg = config::load(&args.config)?;
+    // The range-model stream is heavy; only ask the arrays for it when used.
+    cfg.sensors.range_estimate = cfg.range.use_estimate;
 
     let cot = match cfg.cot.take() {
         Some(c) => Some(output::CotOut::new(c).await?),
@@ -90,7 +93,25 @@ async fn main() -> Result<()> {
         };
         tokio::spawn(registry::watch(reg.clone(), path, cfg.sensors.clone()));
     }
-    let mut translator = translate::Translator::new(&cfg, reg.clone());
+    // Ground heights: each node's height above ground, and the altitude band.
+    let terrain = {
+        let path = match cfg.terrain.file.is_absolute() {
+            true => cfg.terrain.file.clone(),
+            false => args.config.parent().unwrap_or(std::path::Path::new(".")).join(&cfg.terrain.file),
+        };
+        match terrain::Terrain::load(&path) {
+            Ok(t) => {
+                info!(file = %path.display(), "terrain loaded: heights above ground from the grid");
+                Some(Arc::new(t))
+            }
+            Err(e) => {
+                tracing::warn!("no terrain ({e:#}); ground taken as [cue] floor_m below each sensor");
+                None
+            }
+        }
+    };
+    let ground = terrain::Ground::new(terrain, cfg.cue.floor_m);
+    let mut translator = translate::Translator::new(&cfg, reg.clone(), ground);
 
     // Raw frames fan out to dashboard stream viewers.
     let (frames_tx, _) = broadcast::channel::<Arc<Frame>>(1024);

@@ -19,6 +19,7 @@ import socket
 import ssl
 import struct
 import subprocess
+import sys
 import threading
 import time
 import xml.etree.ElementTree as ET
@@ -30,6 +31,10 @@ from urllib.request import Request, urlopen
 import websockets
 
 from recorder import Recorder
+import triage
+from lobs import LobSender
+from simcam import SimCamera
+import outputs as outmod
 
 try:
     import takproto  # decode TAK Protocol v2 (protobuf) mesh CoT
@@ -80,6 +85,22 @@ COT_STALE_SEC = int(os.environ.get("COT_STALE_SEC", "60"))  # drop a track unsee
 # S2M translator (Rust) local API. The S2M tab is proxied through here so the
 # dashboard keeps working when viewed remotely on PORT only.
 S2M_API = os.environ.get("S2M_API", "http://127.0.0.1:8767").rstrip("/")
+
+# Local settings not in git: {"google_maps_api_key": "..."} turns on Google's
+# streamed photorealistic 3D tiles in the 3D view. Read on each request.
+SETTINGS_FILE = os.environ.get("SETTINGS_FILE", os.path.join(HERE, "settings.local.json"))
+
+# Camera triage (triage.py): POI boxes drawn on the map (POI_FILE), the camera
+# from settings.local.json {"camera": {"lat", "lon", "mast_m", "sim"}}. Only
+# the triaged target is sent to the camera system: to every output (S2M tab,
+# outputs.json) whose content is "camera". camera.cot is read once, to seed
+# outputs.json on first run.
+POI_FILE = os.environ.get("POI_FILE", os.path.join(HERE, "poi.json"))
+# CoT outputs (S2M tab). s2m's own [cot] sends to RELAY; the dashboard forwards
+# it to the outputs whose content is "detections".
+OUTPUTS_FILE = os.environ.get("OUTPUTS_FILE", os.path.join(HERE, "outputs.json"))
+RELAY = ("127.0.0.1", int(os.environ.get("S2M_COT_RELAY_PORT", "6971")))
+TERRAIN_DIR = os.path.join(HERE, "terrain")
 
 # Detection event recorder (map page replay): 15 s before a detection, while it
 # is active, and 15 s after. Saved under EVENTS_DIR, newest EVENTS_KEEP kept.
@@ -609,6 +630,259 @@ def tracks_snapshot(now):
     return out
 
 
+def view3d_config():
+    """What the 3D view needs from local settings. The Google key goes to the
+    browser, which fetches the tiles itself: restrict it in Google Cloud to
+    this dashboard's address (HTTP referrer) and to the Map Tiles API."""
+    try:
+        with open(SETTINGS_FILE) as f:
+            s = json.load(f)
+    except (OSError, ValueError):
+        s = {}
+    key = os.environ.get("GOOGLE_MAPS_API_KEY") or s.get("google_maps_api_key") or None
+    return {"google_maps_api_key": key}
+
+
+def load_settings():
+    try:
+        with open(SETTINGS_FILE) as f:
+            s = json.load(f)
+        return s if isinstance(s, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+poi_lock = threading.Lock()
+
+
+def load_pois():
+    try:
+        with open(POI_FILE) as f:
+            p = json.load(f)
+        return p if isinstance(p, list) else []
+    except (OSError, ValueError):
+        return []
+
+
+def save_pois(pois):
+    tmp = POI_FILE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(pois, f, indent=1)
+    os.replace(tmp, POI_FILE)
+
+
+_ground = {"mtime": None, "hdr": None, "h": None}
+
+
+def ground_hae(lat, lon):
+    """Bare-earth height (WGS84 ellipsoid) from the 3D view's terrain grid;
+    sea level (geoid, about -26.7 m here) without it."""
+    import array
+    import gzip
+    try:
+        mt = os.path.getmtime(os.path.join(TERRAIN_DIR, "site.bin.gz"))
+        if mt != _ground["mtime"]:
+            with open(os.path.join(TERRAIN_DIR, "site.json")) as f:
+                hdr = json.load(f)
+            a = array.array("h")
+            with gzip.open(os.path.join(TERRAIN_DIR, "site.bin.gz")) as f:
+                a.frombytes(f.read())
+            _ground.update(mtime=mt, hdr=hdr, h=a)
+        h, a = _ground["hdr"], _ground["h"]
+        if not (h["south"] <= lat <= h["north"] and h["west"] <= lon <= h["east"]):
+            return -26.7
+        c = round((lon - h["west"]) / (h["east"] - h["west"]) * (h["nx"] - 1))
+        r = round((h["north"] - lat) / (h["north"] - h["south"]) * (h["ny"] - 1))
+        return a[r * h["nx"] + c] * h["scale"]
+    except (OSError, ValueError, KeyError, IndexError):
+        return -26.7
+
+
+_cam_cache = {"t": 0.0, "v": None}
+
+
+def camera_config():
+    """The camera from settings (cached 2 s; the sim camera asks 10x a second)."""
+    if time.time() - _cam_cache["t"] < 2.0:
+        return _cam_cache["v"]
+    _cam_cache.update(t=time.time(), v=_camera_config())
+    return _cam_cache["v"]
+
+
+def _camera_config():
+    c = load_settings().get("camera")
+    if not isinstance(c, dict) or c.get("lat") is None or c.get("lon") is None:
+        return None
+    lat, lon = float(c["lat"]), float(c["lon"])
+    mast = float(c.get("mast_m", 6.0))
+    return {"name": c.get("name", "Camera"), "lat": lat, "lon": lon, "mast_m": mast,
+            "hae": ground_hae(lat, lon) + mast, "cot": c.get("cot") or None,
+            "sim": bool(c.get("sim", False)),
+            # Field of view (deg, horizontal), picture width/height, and time
+            # per frame when a target's altitude band needs several.
+            "fov_h_deg": float(c.get("fov_h_deg", triage.FOV_H_DEG)),
+            "aspect": float(c.get("aspect", triage.ASPECT)),
+            "dwell_s": float(c.get("dwell_s", triage.DWELL_S))}
+
+
+# Simulated camera: a stand-in for the real camera system, driven only by the
+# triage CoT it receives (camera.sim true, camera.cot pointing at SIMCAM_LISTEN).
+SIMCAM_LISTEN = ("127.0.0.1", int(os.environ.get("SIMCAM_PORT", "18999")))
+# Simulated drones' truth (where they really are), posted by samples/sim_live.py
+# to /api/sim/truth from this machine only; never CoT. Drawn on the maps, and
+# what the sim camera can "see" to acquire and lock onto. A drone the camera
+# holds for SIM_KILL_S is taken down: it disappears from the truth, the
+# simulator is told (in the answer to its next post) and stops it being heard.
+sim_truth = {"at": 0.0, "drones": []}
+TRUTH_FRESH_S = 2.0
+SIM_KILL_S = 2.0
+sim_kills = []      # this run: [{"uid", "name", "lat", "lon", "hae", "t"}]
+
+
+def truth_now():
+    if time.time() - sim_truth["at"] > TRUTH_FRESH_S:
+        return []
+    down = {k["uid"] for k in sim_kills}
+    return [d for d in sim_truth["drones"] if d["uid"] not in down]
+
+
+def simcam_objects():
+    return [{"uid": "SIM-" + d["uid"], "name": f'{d["name"]} {d["agl"]:.0f}m AGL', "lat": d["lat"], "lon": d["lon"],
+             "hae": d["hae"]} for d in truth_now()]
+
+
+def sim_takedown(obj):
+    """The sim camera held a simulated drone for SIM_KILL_S: take it down."""
+    uid = obj["uid"][len("SIM-"):]
+    if any(k["uid"] == uid for k in sim_kills):
+        return
+    sim_kills.append({"uid": uid, "name": obj.get("name", uid), "lat": obj["lat"], "lon": obj["lon"], "hae": obj["hae"],
+                      "t": time.time()})
+    print(f"sim: {uid} taken down by the camera", flush=True)
+
+
+simcam = SimCamera(camera_config, listen=SIMCAM_LISTEN, get_objects=simcam_objects,
+                   takedown_s=SIM_KILL_S, on_takedown=sim_takedown)
+
+# Simulated swarm through the live system (map header Sim button): samples/
+# sim_live.py adds SIM copies of the arrays to the device list for s2m, flies
+# N truth drones on looping paths until each is taken down or the run is
+# stopped, and removes the SIM arrays again. One run at a time.
+SIM_SCRIPT = os.path.join(os.path.dirname(HERE), "samples", "sim_live.py")
+SIM_LOG = os.path.join(os.path.dirname(HERE), "logs", "sim_live.log")
+SIM_MAX_DRONES = 200
+sim_run = {"proc": None, "drones": None, "started": None, "ended": None, "exit": None}
+sim_lock = threading.Lock()
+
+
+def sim_status():
+    with sim_lock:
+        p = sim_run["proc"]
+        if p is not None and p.poll() is not None:
+            sim_run.update(proc=None, ended=time.time(), exit=p.returncode)
+            p = None
+        last = ""
+        try:
+            with open(SIM_LOG) as f:
+                lines = [l.strip() for l in f if l.strip()]
+                last = lines[-1] if lines else ""
+        except OSError:
+            pass
+        truth = truth_now() if p is not None else []
+        return {"running": p is not None, "drones": sim_run["drones"], "alive": len(truth), "down": len(sim_kills),
+                "kills": sim_kills[-50:], "truth": truth, "started": sim_run["started"],
+                "elapsed_s": round(time.time() - sim_run["started"], 1) if p is not None else None,
+                "ended": sim_run["ended"], "exit": sim_run["exit"], "last": last, "max_drones": SIM_MAX_DRONES}
+
+
+def sim_start(drones):
+    with sim_lock:
+        if sim_run["proc"] is not None and sim_run["proc"].poll() is None:
+            return False
+        os.makedirs(os.path.dirname(SIM_LOG), exist_ok=True)
+        log = open(SIM_LOG, "w")
+        cmd = [sys.executable, "-u", SIM_SCRIPT, "--drones", str(drones),
+               "--truth-url", f"http://127.0.0.1:{PORT}/api/sim/truth"]
+        sim_kills.clear()
+        sim_truth.update(at=0.0, drones=[])
+        sim_run.update(proc=subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, cwd=os.path.dirname(HERE)),
+                       drones=drones, started=time.time(), ended=None, exit=None)
+        log.close()
+        return True
+
+
+def sim_stop():
+    """Ask the simulator to stop (it cleans up the SIM arrays); kill it if it hangs."""
+    with sim_lock:
+        p = sim_run["proc"]
+        if p is None or p.poll() is not None:
+            return False
+        p.terminate()
+
+    def reap():
+        try:
+            p.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            p.kill()
+    threading.Thread(target=reap, daemon=True).start()
+    return True
+
+triage_state = triage.Triage()
+triage_latest = {"target": None, "camera": None, "reason": "not started"}
+
+
+def _seed_outputs():
+    """First run: carry over camera.cot from settings, plus s2m's old multicast."""
+    seed = []
+    cot = (load_settings().get("camera") or {}).get("cot")
+    if cot:
+        u = urlparse(cot)
+        if u.hostname and u.port:
+            seed.append({"name": "Sim camera" if u.hostname == SIMCAM_LISTEN[0] else "Camera",
+                         "content": "camera", "transport": u.scheme if u.scheme in ("udp", "tcp") else "udp",
+                         "mode": "unicast", "host": u.hostname, "port": u.port})
+    seed.append({"name": "TAK SA multicast", "content": "detections", "transport": "udp",
+                 "mode": "multicast", "host": "239.2.3.1", "port": 6969, "ttl": 1})
+    return seed
+
+
+outputs = outmod.Outputs(OUTPUTS_FILE)
+lob_sender = LobSender(os.path.join(HERE, "lobs_sent.json"))  # lines of bearing for TAK (lobs.py)
+
+
+def triage_loop():
+    """Once a second: pick the camera's target; send it (only it) as CoT. Also
+    the lines of bearing (lobs.py) to the "lobs" outputs."""
+    global triage_latest
+    had_target = False
+    while True:
+        t0 = time.time()
+        try:
+            if outputs.has("lobs"):
+                for m in lob_sender.messages(s2m_cues()):
+                    outputs.send("lobs", m)
+        except Exception as e:
+            print(f"lobs: {e}", flush=True)
+        try:
+            cam = camera_config()
+            if cam is None:
+                triage_latest = {"target": None, "camera": None, "reason": "no camera configured"}
+            else:
+                with poi_lock:
+                    pois = load_pois()
+                cues = s2m_cues()
+                res = triage_state.update(cues, pois, cam)
+                res["cot_dest"] = ", ".join(o["dest"] for o in outputs.snapshot()["outputs"]
+                                            if o["content"] == "camera" and o["status"]) or None
+                triage_latest = res
+                if res["target"] or had_target:
+                    outputs.send("camera", triage.cot_spi(res))
+                had_target = bool(res["target"])
+        except Exception as e:  # keep triaging through a bad cycle
+            print(f"triage: {e}", flush=True)
+        time.sleep(max(0.1, 1.0 - (time.time() - t0)))
+
+
 def s2m_cues():
     """s2m's current processed detections (cues). [] if s2m is unreachable."""
     try:
@@ -620,7 +894,9 @@ def s2m_cues():
 
 
 recorder = Recorder(EVENTS_DIR, tracks_snapshot, s2m_cues, pre_s=EVENT_PRE_S,
-                    post_s=EVENT_POST_S, keep=EVENTS_KEEP)
+                    post_s=EVENT_POST_S, keep=EVENTS_KEEP,
+                    get_extra=lambda: {"triage": {k: v for k, v in triage_latest.items() if k != "candidates"},
+                                       "simcam": simcam.status(), "truth": truth_now()})
 
 
 def overlays_snapshot():
@@ -649,13 +925,33 @@ class Handler(SimpleHTTPRequestHandler):
         super().__init__(*a, directory=HERE, **kw)
 
     def end_headers(self):
-        self.send_header("Cache-Control", "no-store")
+        # Third-party libraries (Cesium is ~20 MB) may be cached; our pages and data may not.
+        vendor = self.path.startswith("/vendor/") or (self.path.startswith("/terrain/") and ".bin.gz?v=" in self.path)
+        self.send_header("Cache-Control", "max-age=86400" if vendor else "no-store")
         super().end_headers()
 
     def send_json(self, code, obj):
         body = json.dumps(obj).encode()
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def send_terrain(self, name):
+        """The 3D view's terrain (tools/build_terrain.py). The grid is sent
+        gzipped as stored; the page asks for it with ?v=<build time>."""
+        try:
+            with open(os.path.join(HERE, "terrain", name), "rb") as f:
+                body = f.read()
+        except OSError:
+            return self.send_json(404, {"error": "no terrain built"})
+        self.send_response(200)
+        if name.endswith(".gz"):
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Encoding", "gzip")
+        else:
+            self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -703,6 +999,19 @@ class Handler(SimpleHTTPRequestHandler):
             self.send_json(200, tracks_snapshot(time.time()))
         elif path == "/api/overlays":
             self.send_json(200, overlays_snapshot())
+        elif path == "/api/3d-config":
+            self.send_json(200, view3d_config())
+        elif path == "/api/sim":
+            return self.send_json(200, sim_status())
+        elif path == "/api/triage":
+            self.send_json(200, triage_latest)
+        elif path == "/api/camera":
+            self.send_json(200, simcam.status())
+        elif path == "/api/outputs":
+            self.send_json(200, outputs.snapshot())
+        elif path == "/api/poi":
+            with poi_lock:
+                self.send_json(200, load_pois())
         elif path == "/api/events":
             self.send_json(200, recorder.list())
         elif path.startswith("/api/events/"):
@@ -718,12 +1027,68 @@ class Handler(SimpleHTTPRequestHandler):
         elif path in ("/", "/index.html"):
             self.path = "/index.html"
             super().do_GET()
+        elif path in ("/3d", "/3d.html"):
+            self.path = "/3d.html"
+            super().do_GET()
+        elif path in ("/terrain/site.json", "/terrain/site.bin.gz", "/terrain/surface.json", "/terrain/surface.bin.gz"):
+            self.send_terrain(path.rsplit("/", 1)[1])
         elif path.startswith("/vendor/") and ".." not in path:
             super().do_GET()  # served from HERE by SimpleHTTPRequestHandler
         else:
             self.send_error(404)
 
     def do_POST(self):
+        if self.path == "/api/poi":
+            try:
+                data = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
+                (s, w), (n, e) = data["bounds"]
+                s, w, n, e = (coord(s, -90, 90), coord(w, -180, 180), coord(n, -90, 90), coord(e, -180, 180))
+                if None in (s, w, n, e) or not (s < n and w < e):
+                    raise ValueError
+                name = str(data.get("name") or "POI").strip()[:40] or "POI"
+            except (ValueError, KeyError, TypeError, AttributeError):
+                return self.send_json(400, {"error": "need name and bounds [[south, west], [north, east]]"})
+            with poi_lock:
+                pois = load_pois()
+                poi = {"id": f"poi-{int(time.time() * 1000)}", "name": name, "bounds": [[s, w], [n, e]]}
+                pois.append(poi)
+                save_pois(pois)
+            return self.send_json(200, poi)
+        if self.path == "/api/outputs":
+            try:
+                data = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
+                if not isinstance(data, dict):
+                    raise ValueError("bad request")
+                return self.send_json(200, outputs.upsert(data))
+            except ValueError as e:
+                return self.send_json(400, {"error": str(e)})
+        if self.path == "/api/sim/truth":
+            # From the simulator on this machine only.
+            if self.client_address[0] != "127.0.0.1":
+                return self.send_json(403, {"error": "local only"})
+            try:
+                data = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
+                drones = [{k: d[k] for k in ("uid", "name", "lat", "lon", "hae", "agl", "speed_mps", "pattern")} for d in data["drones"]]
+            except (ValueError, KeyError, TypeError):
+                return self.send_json(400, {"error": "need {drones: [...]}"})
+            sim_truth.update(at=time.time(), drones=drones)
+            return self.send_json(200, {"ok": True, "killed": [k["uid"] for k in sim_kills]})
+        if self.path == "/api/lobs/clear":
+            lob_sender.clear_all()
+            return self.send_json(200, {"ok": True, "deleting": len(lob_sender.deleting)})
+        if self.path == "/api/sim/stop":
+            stopped = sim_stop()
+            return self.send_json(200 if stopped else 409, {**sim_status(), "stopping": stopped})
+        if self.path == "/api/sim":
+            try:
+                n = int(self.headers.get("Content-Length", 0))
+                drones = int((json.loads(self.rfile.read(n)) if n else {}).get("drones", 10))
+            except (ValueError, AttributeError, TypeError):
+                drones = 0
+            if not 1 <= drones <= SIM_MAX_DRONES:
+                return self.send_json(400, {"error": f"drones must be 1 to {SIM_MAX_DRONES}"})
+            started = sim_start(drones)
+            return self.send_json(200 if started else 409, {**sim_status(), "started_now": started})
         if self.path == "/api/sample-gps":
             try:
                 result = refresh_sensor_gps()
@@ -756,6 +1121,15 @@ class Handler(SimpleHTTPRequestHandler):
 
     def do_DELETE(self):
         url = urlparse(self.path)
+        if url.path == "/api/outputs":
+            outputs.remove(parse_qs(url.query).get("id", [""])[0])
+            return self.send_json(200, {"ok": True})
+        if url.path == "/api/poi":
+            pid = parse_qs(url.query).get("id", [""])[0]
+            with poi_lock:
+                pois = load_pois()
+                save_pois([p for p in pois if p.get("id") != pid])
+            return self.send_json(200, {"ok": True})
         if url.path != "/api/devices":
             return self.send_error(404)
         ip = parse_qs(url.query).get("ip", [""])[0]
@@ -777,6 +1151,12 @@ if __name__ == "__main__":
         threading.Thread(target=cot_listener, daemon=True).start()
     load_sensor_gps()
     threading.Thread(target=recorder.run, daemon=True).start()
+    outputs.load(seed=_seed_outputs())
+    threading.Thread(target=outmod.relay_loop, args=(RELAY, outputs), daemon=True).start()
+    threading.Thread(target=triage_loop, daemon=True).start()
+    cam0 = camera_config()
+    if cam0 and cam0["sim"]:
+        simcam.start()
     # One-shot sensor GPS sample at startup so the map isn't empty; after that it
     # only refreshes when the user clicks Refresh (no continuous streaming).
     threading.Thread(target=refresh_sensor_gps, daemon=True).start()

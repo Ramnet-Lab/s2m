@@ -101,7 +101,7 @@ async fn session(node: &NodeCfg, tx: &mpsc::Sender<Frame>, reg: &Registry) -> Re
             if wanted && subscribed.insert(d.clone()) {
                 info!(node = %node.name, detector = %d, "subscribing");
                 reg.update_status(&node.name, |s| s.detectors.push(d.clone()));
-                for cmd in squarehead::detector_subscriptions(&d, node.filtered, &mut next_id) {
+                for cmd in squarehead::detector_subscriptions(&d, node.filtered, node.range_estimate, &mut next_id) {
                     sink.send(Message::Text(cmd.to_string().into())).await?;
                 }
             }

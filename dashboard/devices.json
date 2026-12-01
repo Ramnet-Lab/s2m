@@ -137,5 +137,12 @@
     "group": "Radios",
     "lat": null,
     "lon": null
+  },
+  {
+    "name": "AS10 (Traffic Light)",
+    "ip": "10.2.60.203",
+    "group": "Radios",
+    "lat": null,
+    "lon": null
   }
 ]

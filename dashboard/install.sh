@@ -25,6 +25,8 @@ install_local() {
   . .venv/bin/activate
   python -m pip install --quiet --upgrade pip
   python -m pip install --quiet -r requirements.txt
+  # CesiumJS for the 3D map (/3d); the rest of the dashboard works without it.
+  [ -f vendor/cesium/Cesium.js ] || sh tools/fetch_cesium.sh || echo "  (3D map unavailable: could not fetch CesiumJS)"
   say "Installed. To run:"
   echo "  cd \"$PWD\" && . .venv/bin/activate && python -u monitor.py"
   echo "  then open http://localhost:$PORT"

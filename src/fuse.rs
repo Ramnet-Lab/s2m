@@ -148,6 +148,8 @@ pub struct Fuser {
     range: RangeCfg,
     /// The arrays' range models, for single-array range.
     models: crate::range::Models,
+    /// Ground heights, for the altitude band.
+    ground: crate::terrain::Ground,
     origin: Option<Llh>,
     cands: BTreeMap<Key, Cand>,
     tracks: BTreeMap<u64, Trk>,
@@ -160,7 +162,7 @@ fn secs(a: DateTime<Utc>, b: DateTime<Utc>) -> f64 {
 }
 
 impl Fuser {
-    pub fn new(cfg: FuseCfg, noise: BearingCfg, vol: CueCfg, range: &RangeCfg) -> Self {
+    pub fn new(cfg: FuseCfg, noise: BearingCfg, vol: CueCfg, range: &RangeCfg, ground: crate::terrain::Ground) -> Self {
         Self {
             cfg,
             noise,
@@ -169,6 +171,7 @@ impl Fuser {
             ce_m: range.ce_m,
             range: range.clone(),
             models: crate::range::Models::default(),
+            ground,
             origin: None,
             cands: BTreeMap::new(),
             tracks: BTreeMap::new(),
@@ -278,6 +281,14 @@ impl Fuser {
         self.cfg.coast_s + self.cfg.window_s
     }
 
+    /// Whether a fused track's position is within hearing of a node at `s`
+    /// (the same 1.5 x max range bound as for a new fix). Far off, a bearing
+    /// sweeps past many places and its angular gate means little: with 15 deg
+    /// of elevation error a ray from 2 km away can pass through any track.
+    fn reachable(&self, kf: &Kf, s: V3) -> bool {
+        norm(sub([kf.x[0], kf.x[1], kf.x[2]], s)) <= self.vol.max_range_m * 1.5
+    }
+
     fn is_live(&self, key: &Key, now: DateTime<Utc>) -> bool {
         self.cands.get(key).is_some_and(|c| secs(now, c.b.recv) <= self.cfg.window_s)
     }
@@ -285,8 +296,9 @@ impl Fuser {
     fn update_member(&mut self, tid: u64, key: &Key, now: DateTime<Utc>) {
         let max_dt = self.max_dt();
         let c = &self.cands[key];
+        let reach = self.tracks[&tid].kf.as_ref().is_some_and(|kf| self.reachable(kf, c.s));
         let trk = self.tracks.get_mut(&tid).expect("member's track exists");
-        let inn = trk.kf.as_ref().and_then(|kf| innovate(kf, &c.b, c.s, &self.noise, max_dt));
+        let inn = trk.kf.as_ref().filter(|_| reach).and_then(|kf| innovate(kf, &c.b, c.s, &self.noise, max_dt));
         match inn {
             Some(inn) if inn.d2 <= CHI2[1] => {
                 trk.kf = Some(inn.apply());
@@ -313,7 +325,12 @@ impl Fuser {
         let mut best: Option<(u64, Innov)> = None;
         let mut explained = false;
         for (&tid, trk) in &self.tracks {
-            let Some(inn) = trk.kf.as_ref().and_then(|kf| innovate(kf, &c.b, c.s, &self.noise, self.max_dt())) else {
+            let Some(inn) = trk
+                .kf
+                .as_ref()
+                .filter(|kf| self.reachable(kf, c.s))
+                .and_then(|kf| innovate(kf, &c.b, c.s, &self.noise, self.max_dt()))
+            else {
                 continue;
             };
             if inn.d2 > CHI2[1] {
@@ -645,14 +662,39 @@ impl Fuser {
                 let el = b.el_deg.to_radians();
                 // Range error is along the ray; its vertical share scales with sin(el).
                 let assumed_le = |ce: f64| (ce * el.sin().abs()).max(10.0);
+                // Altitude band: halfway up the stretch of bearing between the
+                // band's heights above ground. Error: half the stretch along
+                // the ray, and the bearing errors across it.
+                let band = match (trk.range_hint, self.vol.band_agl_m) {
+                    (None, Some([lo, hi])) => crate::terrain::band(
+                        &self.ground,
+                        b.sensor,
+                        b.az_deg,
+                        b.el_deg,
+                        self.vol.min_range_m,
+                        self.vol.max_range_m,
+                        lo,
+                        hi,
+                    ),
+                    _ => None,
+                };
                 let est = match trk.range_hint {
-                    None if self.range.use_estimate => {
+                    None if band.is_none() && self.range.use_estimate => {
                         self.models.lookup(&b.node, &b.detector, b.rel_az_deg, b.rel_el_deg, b.recv, self.range.max_age_s)
                     }
                     _ => None,
                 };
                 let (range, range_source, ce_m, le_m, range_max_m) = match (trk.range_hint, est) {
                     (Some(r), _) => (r, "last_fix", self.ce_m, assumed_le(self.ce_m), None),
+                    (None, _) if band.is_some() => {
+                        let (r0, r, r1) = band.expect("band");
+                        let sr = ((r1 - r0) / 2.0).max(1.0);
+                        let az_s = self.noise.azimuth_sigma.at(b.el_deg).to_radians();
+                        let el_s = self.noise.elevation_sigma.at(b.el_deg).to_radians();
+                        let ce = (sr * el.cos()).hypot(r * az_s).hypot(r * el.sin().abs() * el_s);
+                        let le = (sr * el.sin()).hypot(r * el.cos() * el_s);
+                        (r, "band", ce, le, None)
+                    }
                     (None, Some(c)) => {
                         let r = c.distance_at(self.range.point_p);
                         let [hi, lo] = self.range.spread_p;
@@ -1156,7 +1198,7 @@ mod tests {
     const O: Llh = (25.4783, -80.3894, 2.6);
 
     fn fuser() -> Fuser {
-        Fuser::new(FuseCfg::default(), BearingCfg::default(), CueCfg::default(), &RangeCfg::default())
+        Fuser::new(FuseCfg::default(), BearingCfg::default(), CueCfg::default(), &RangeCfg::default(), crate::terrain::Ground::flat(5.0))
     }
 
     fn at(t: f64) -> DateTime<Utc> {
@@ -1188,6 +1230,36 @@ mod tests {
             confidence: 0.9,
             threshold: None,
         }
+    }
+
+    #[test]
+    fn far_node_bearing_through_a_fused_track_does_not_join_it() {
+        // A drone heard by two nodes is fused. A node 2.5 km away hears a
+        // different drone whose bearing passes right through the fused
+        // track: out of reach (1.5 x max range), so it must stay its own.
+        let a = [150.0, 200.0, 80.0];
+        let drone = move |_t: f64| a;
+        let far_s = [-2500.0, 200.0, 0.0];
+        let other = move |_t: f64| add(far_s, [0.1 * (a[0] - far_s[0]), 0.1 * (a[1] - far_s[1]), 0.1 * (a[2] - far_s[2])]);
+        let mut f = fuser();
+        let mut tracks = Vec::new();
+        for i in 0..30 {
+            let t = i as f64 * 0.2;
+            let mut ev = f.bearing(heard_at("north", "c1", [0.0, 0.0, 0.0], &drone, t));
+            ev.extend(f.bearing(heard_at("east", "c2", [300.0, 0.0, 0.0], &drone, t + 0.05)));
+            if t > 2.0 {
+                ev.extend(f.bearing(heard_at("far", "c3", far_s, &other, t + 0.1)));
+            }
+            ev.extend(f.tick(at(t + 0.15)));
+            tracks.extend(ev.into_iter().filter_map(|e| if let Event::Track(t) = e { Some(t) } else { None }));
+        }
+        assert!(tracks.iter().any(|t| t.kind == "fused"), "north and east fuse");
+        for t in &tracks {
+            if t.kind == "fused" {
+                assert!(t.sources.iter().all(|s| s.node != "far"), "far node joined a fused track 2.5 km away");
+            }
+        }
+        f.check();
     }
 
     #[test]
@@ -1225,6 +1297,25 @@ mod tests {
             for e in ev { if let Event::Track(t) = e { last = Some(t) } }
         }
         assert_eq!(last.unwrap().range_source, "assumed");
+    }
+
+    #[test]
+    fn single_node_point_halfway_up_the_altitude_band() {
+        // Sensor on flat ground 5 m up; band 20-155 m above ground: the point
+        // goes where the bearing is 87.5 m above ground, whatever the range model.
+        let drone = |_t: f64| [100.0, 200.0, 120.0];
+        let vol = CueCfg { band_agl_m: Some([20.0, 155.0]), ..CueCfg::default() };
+        let mut f = Fuser::new(FuseCfg::default(), BearingCfg::default(), vol, &RangeCfg::default(), crate::terrain::Ground::flat(5.0));
+        let mut last = None;
+        for i in 0..8 {
+            let t = i as f64 * 0.5;
+            let mut ev = f.bearing(heard_at("north", "c1", [0.0, 0.0, 0.0], &drone, t));
+            ev.extend(f.tick(at(t + 0.02)));
+            for e in ev { if let Event::Track(t) = e { last = Some(t) } }
+        }
+        let t = last.expect("a single-node track");
+        assert_eq!((t.kind, t.range_source), ("single", "band"));
+        assert!((t.hae - (O.2 - 5.0 + 87.5)).abs() < 2.0, "hae {}", t.hae);
     }
 
     struct Run {
