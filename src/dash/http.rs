@@ -1,0 +1,205 @@
+//! Dashboard HTTP routes (the port of monitor.py's Handler).
+//!
+//! Our pages and data are sent no-store; vendor libraries (Cesium is ~20 MB)
+//! and versioned terrain (?v=<build time>) may be cached for a day.
+
+use super::{Dash, store};
+use axum::Router;
+use axum::body::Body;
+use axum::extract::{Query, RawQuery, State};
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+type S = State<Arc<Dash>>;
+
+pub fn router(dash: Arc<Dash>) -> Router {
+    let vendor = tower_http::services::ServeDir::new(dash.path("vendor"));
+    Router::new()
+        .route("/", get(index))
+        .route("/index.html", get(index))
+        .route("/3d", get(page3d))
+        .route("/3d.html", get(page3d))
+        .route("/terrain/{name}", get(terrain))
+        .route("/api/status", get(status))
+        .route("/api/overlays", get(overlays))
+        .route("/api/3d-config", get(view3d))
+        .route("/api/poi", get(poi_list).post(poi_add).delete(poi_del))
+        .route("/api/devices", axum::routing::post(device_upsert).delete(device_del))
+        .nest_service(
+            "/vendor",
+            tower::ServiceBuilder::new()
+                .layer(tower_http::set_header::SetResponseHeaderLayer::overriding(
+                    header::CACHE_CONTROL,
+                    HeaderValue::from_static("max-age=86400"),
+                ))
+                .service(vendor),
+        )
+        .layer(tower_http::set_header::SetResponseHeaderLayer::if_not_present(header::CACHE_CONTROL, HeaderValue::from_static("no-store")))
+        .with_state(dash)
+}
+
+fn json_resp(code: StatusCode, v: Value) -> Response {
+    (code, [(header::CONTENT_TYPE, "application/json")], v.to_string()).into_response()
+}
+
+fn err(code: StatusCode, msg: &str) -> Response {
+    json_resp(code, json!({ "error": msg }))
+}
+
+fn file_page(dash: &Dash, name: &str) -> Response {
+    match std::fs::read(dash.path(name)) {
+        Ok(b) => ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], b).into_response(),
+        Err(_) => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn index(State(d): S) -> Response {
+    file_page(&d, "index.html")
+}
+
+async fn page3d(State(d): S) -> Response {
+    file_page(&d, "3d.html")
+}
+
+/// The 3D view's terrain (tools/build_terrain.py); grids sent gzipped as stored.
+async fn terrain(State(d): S, axum::extract::Path(name): axum::extract::Path<String>, RawQuery(q): RawQuery) -> Response {
+    if !matches!(name.as_str(), "site.json" | "site.bin.gz" | "surface.json" | "surface.bin.gz") {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let Ok(body) = std::fs::read(d.path("terrain").join(&name)) else {
+        return err(StatusCode::NOT_FOUND, "no terrain built");
+    };
+    let mut r = Response::new(Body::from(body));
+    let h = r.headers_mut();
+    if name.ends_with(".gz") {
+        h.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
+        h.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+        if q.is_some_and(|q| q.starts_with("v=")) {
+            h.insert(header::CACHE_CONTROL, HeaderValue::from_static("max-age=86400"));
+        }
+    } else {
+        h.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    }
+    r
+}
+
+async fn status(State(d): S) -> Response {
+    let gps: Map<String, Value> = store::load(&d.path("sensor_gps.json"));
+    json_resp(StatusCode::OK, Value::Array(d.devices.snapshot(&gps)))
+}
+
+async fn overlays(State(d): S) -> Response {
+    let v: Vec<Value> = store::load(&d.path("overlays.json"));
+    json_resp(StatusCode::OK, Value::Array(v))
+}
+
+/// The Google key for photorealistic 3D tiles: env GOOGLE_MAPS_API_KEY, else settings.
+async fn view3d(State(d): S) -> Response {
+    let s: Map<String, Value> = store::load(&d.path("settings.local.json"));
+    let key = std::env::var("GOOGLE_MAPS_API_KEY").ok().filter(|k| !k.is_empty()).map(Value::String)
+        .or_else(|| s.get("google_maps_api_key").filter(|k| k.as_str().is_some_and(|k| !k.is_empty())).cloned())
+        .unwrap_or(Value::Null);
+    json_resp(StatusCode::OK, json!({ "google_maps_api_key": key }))
+}
+
+/// Optional latitude/longitude: blank -> None, out of range or not a number -> Err.
+fn coord(v: Option<&Value>, lo: f64, hi: f64) -> Result<Option<f64>, ()> {
+    let f = match v {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::String(s)) if s.trim().is_empty() => return Ok(None),
+        Some(Value::String(s)) => s.trim().parse::<f64>().map_err(|_| ())?,
+        Some(Value::Number(n)) => n.as_f64().ok_or(())?,
+        _ => return Err(()),
+    };
+    (lo..=hi).contains(&f).then_some(Some(f)).ok_or(())
+}
+
+static POI_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+async fn poi_list(State(d): S) -> Response {
+    let _g = POI_LOCK.lock().expect("poi");
+    json_resp(StatusCode::OK, Value::Array(store::load(&d.path("poi.json"))))
+}
+
+async fn poi_add(State(d): S, body: axum::body::Bytes) -> Response {
+    let parsed = (|| {
+        let v: Value = serde_json::from_slice(&body).map_err(|_| ())?;
+        let b = v.get("bounds").and_then(Value::as_array).ok_or(())?;
+        let pair = |i: usize| b.get(i).and_then(Value::as_array).filter(|a| a.len() == 2).ok_or(());
+        let (sw, ne) = (pair(0)?, pair(1)?);
+        let s = coord(sw.first(), -90.0, 90.0)?.ok_or(())?;
+        let w = coord(sw.get(1), -180.0, 180.0)?.ok_or(())?;
+        let n = coord(ne.first(), -90.0, 90.0)?.ok_or(())?;
+        let e = coord(ne.get(1), -180.0, 180.0)?.ok_or(())?;
+        if !(s < n && w < e) {
+            return Err(());
+        }
+        let name: String = v.get("name").and_then(Value::as_str).unwrap_or("POI").trim().chars().take(40).collect();
+        Ok((if name.is_empty() { "POI".to_string() } else { name }, [[s, w], [n, e]]))
+    })();
+    let Ok((name, bounds)) = parsed else {
+        return err(StatusCode::BAD_REQUEST, "need name and bounds [[south, west], [north, east]]");
+    };
+    let _g = POI_LOCK.lock().expect("poi");
+    let mut pois: Vec<Value> = store::load(&d.path("poi.json"));
+    let poi = json!({ "id": format!("poi-{}", (super::devices::now_s() * 1000.0) as u64), "name": name, "bounds": bounds });
+    pois.push(poi.clone());
+    if let Err(e) = store::save(&d.path("poi.json"), &pois) {
+        return err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+    }
+    json_resp(StatusCode::OK, poi)
+}
+
+#[derive(Deserialize)]
+struct IdQ {
+    #[serde(default)]
+    id: String,
+}
+
+async fn poi_del(State(d): S, Query(q): Query<IdQ>) -> Response {
+    let _g = POI_LOCK.lock().expect("poi");
+    let pois: Vec<Value> = store::load(&d.path("poi.json"));
+    let keep: Vec<Value> = pois.into_iter().filter(|p| p.get("id").and_then(Value::as_str) != Some(q.id.as_str())).collect();
+    match store::save(&d.path("poi.json"), &keep) {
+        Ok(()) => json_resp(StatusCode::OK, json!({ "ok": true })),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    }
+}
+
+async fn device_upsert(State(d): S, body: axum::body::Bytes) -> Response {
+    let Ok(v) = serde_json::from_slice::<Value>(&body) else { return err(StatusCode::BAD_REQUEST, "bad request") };
+    let s = |k: &str| v.get(k).map(|x| x.as_str().map(str::to_string).unwrap_or_else(|| if x.is_null() { String::new() } else { x.to_string() })).unwrap_or_default();
+    let name: String = s("name").trim().chars().take(60).collect();
+    let ip = s("ip").trim().to_string();
+    let group = { let g: String = s("group").trim().chars().take(40).collect(); if g.is_empty() { "Other".into() } else { g } };
+    let orig_ip = Some(s("orig_ip").trim().to_string()).filter(|o| !o.is_empty());
+    let (Ok(lat), Ok(lon)) = (coord(v.get("lat"), -90.0, 90.0), coord(v.get("lon"), -180.0, 180.0)) else {
+        return err(StatusCode::BAD_REQUEST, "bad request");
+    };
+    if name.is_empty() {
+        return err(StatusCode::BAD_REQUEST, "Name is required");
+    }
+    if !super::devices::valid_address(&ip) {
+        return err(StatusCode::BAD_REQUEST, "Not a valid IP address or hostname");
+    }
+    if lat.is_none() != lon.is_none() {
+        return err(StatusCode::BAD_REQUEST, "Enter both latitude and longitude, or neither");
+    }
+    match d.devices.upsert(name, ip, group, orig_ip, lat, lon) {
+        Ok(()) => json_resp(StatusCode::OK, json!({ "ok": true })),
+        Err(e) => err(StatusCode::BAD_REQUEST, &e),
+    }
+}
+
+async fn device_del(State(d): S, Query(q): Query<HashMap<String, String>>) -> Response {
+    let ip = q.get("ip").cloned().unwrap_or_default();
+    match d.devices.remove(&ip) {
+        Ok(()) => json_resp(StatusCode::OK, json!({ "ok": true })),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    }
+}

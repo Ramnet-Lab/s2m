@@ -2,6 +2,7 @@ mod api;
 mod config;
 mod cot;
 mod cue;
+mod dash;
 mod fuse;
 mod geo;
 mod ingest;
@@ -112,6 +113,14 @@ async fn main() -> Result<()> {
     };
     let ground = terrain::Ground::new(terrain, cfg.cue.floor_m);
     let mut translator = translate::Translator::new(&cfg, reg.clone(), ground);
+    // The dashboard (replacing dashboard/monitor.py), when enabled.
+    if cfg.dashboard.enabled {
+        let dir = match cfg.dashboard.dir.is_absolute() {
+            true => cfg.dashboard.dir.clone(),
+            false => args.config.parent().unwrap_or(std::path::Path::new(".")).join(&cfg.dashboard.dir),
+        };
+        dash::spawn(cfg.dashboard.clone(), dir).await?;
+    }
 
     // Raw frames fan out to dashboard stream viewers.
     let (frames_tx, _) = broadcast::channel::<Arc<Frame>>(1024);

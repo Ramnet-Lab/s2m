@@ -19,6 +19,8 @@ pub struct Config {
     pub fuse: FuseCfg,
     #[serde(default)]
     pub terrain: TerrainCfg,
+    #[serde(default)]
+    pub dashboard: DashCfg,
     pub cot: Option<CotCfg>,
     pub rest: Option<RestCfg>,
     pub medusa: Option<MedusaCfg>,
@@ -191,6 +193,25 @@ impl SigmaTable {
             }
         }
         v[v.len() - 1][1]
+    }
+}
+
+/// The dashboard (src/dash), served by s2m. Off until the Python dashboard
+/// (dashboard/monitor.py) is retired; both use the files in `dir`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct DashCfg {
+    pub enabled: bool,
+    pub bind: String,
+    pub port: u16,
+    /// Pages, vendor libraries, terrain and the JSON stores (devices.json,
+    /// poi.json, ...). Relative paths are taken from the config file's directory.
+    pub dir: PathBuf,
+}
+
+impl Default for DashCfg {
+    fn default() -> Self {
+        Self { enabled: false, bind: "0.0.0.0".into(), port: 8766, dir: "dashboard".into() }
     }
 }
 
