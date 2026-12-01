@@ -113,13 +113,17 @@ pub struct LobSender {
     /// uid -> (deletes still to send, start point and colour if known)
     deleting: HashMap<String, (u32, Option<(Pt, i32)>)>,
     saved: Option<BTreeSet<String>>,
+    /// Every line drawn for a SIM track since the last clean-up, for the full
+    /// clean-up when a sim run ends.
+    sim_seen: BTreeMap<String, (Pt, i32)>,
 }
 
 impl LobSender {
     /// Lines listed in `file` are left over from before: delete them.
     pub fn new(file: PathBuf) -> Self {
         let left: Vec<String> = super::store::load(&file);
-        Self { file, sent: BTreeMap::new(), deleting: left.into_iter().map(|u| (u, (DELETE_REPEATS, None))).collect(), saved: None }
+        Self { file, sent: BTreeMap::new(), deleting: left.into_iter().map(|u| (u, (DELETE_REPEATS, None))).collect(), saved: None,
+               sim_seen: BTreeMap::new() }
     }
 
     /// Delete every line sent (or still being deleted).
@@ -131,6 +135,17 @@ impl LobSender {
             v.0 = DELETE_REPEATS;
         }
         self.deleting.len()
+    }
+
+    /// A sim run ended: remove every line drawn for its tracks, including ones
+    /// already ended during the run (DELETE_REPEATS times again).
+    pub fn clear_sim(&mut self) -> usize {
+        let seen = std::mem::take(&mut self.sim_seen);
+        for (u, s) in &seen {
+            self.sent.remove(u);
+            self.deleting.insert(u.clone(), (DELETE_REPEATS, Some(*s)));
+        }
+        seen.len()
     }
 
     /// This update's messages: the current lines, and deletes for gone ones.
@@ -153,6 +168,11 @@ impl LobSender {
             self.saved = Some(keep);
         }
         self.sent = now.into_iter().map(|(u, l)| (u, (l.sensor, l.colour))).collect();
+        for (u, s) in &self.sent {
+            if u.contains("-SIM-") {
+                self.sim_seen.insert(u.clone(), *s);
+            }
+        }
         msgs
     }
 }
@@ -166,6 +186,31 @@ mod tests {
         assert_eq!(short("s2m-SIM-AS15-sensor-SIM-AS15-T3-1"), "T3-1");
         assert_eq!(short("s2m-AS14-sensor-01M8QBRAEAWZE6AEJTGZA1MF3Z"), "A1MF3Z");
         assert_eq!((BEARING, FIX), (-429290, -2349530)); // same as lobs.py
+    }
+
+    #[test]
+    fn sim_end_removes_every_sim_line() {
+        use crate::cue::{Point, Ray, Source};
+        let pt = Point { lat: 25.5, lon: -80.4, hae: 50.0, range_m: 300.0, half_width_m: 1.0, bottom_hae: 0.0, top_hae: 0.0 };
+        let cue = |track: &str| Cue {
+            uid: format!("cue-{track}"), track: track.into(), kind: "bearing", time: chrono::Utc::now(), stale: chrono::Utc::now(),
+            sources: vec![Source { node: "SIM-AS1-sensor".into(), candidate: "c".into(), sensor_lat: 25.49, sensor_lon: -80.40, sensor_hae: 5.0,
+                                   sensor_ground_hae: None, sensor_agl_m: None, az_deg: 10.0, el_deg: 5.0 }],
+            ray: Some(Ray { az_sigma_deg: 2.0, el_sigma_deg: 3.0, sigma_multiplier: 2.0, limited_by: "max_range", range_source: "band",
+                            start: pt, end: pt, aim: pt, aim_err_m: 1.0, aim_vert_err_m: 1.0, points: vec![pt, pt], band: None }),
+            fix: None,
+        };
+        let f = std::env::temp_dir().join(format!("s2m-lobs-sim-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&f);
+        let mut l = LobSender::new(f.clone());
+        l.messages(&[cue("s2m-SIM-AS1-sensor-SIM-AS1-T1-1"), cue("s2m-SIM-AS1-sensor-SIM-AS1-T2-1")]);
+        for _ in 0..DELETE_REPEATS + 1 {
+            l.messages(&[cue("s2m-SIM-AS1-sensor-SIM-AS1-T2-1")]); // T1's line ends and is fully deleted
+        }
+        assert_eq!(l.clear_sim(), 2, "both lines, including the one already ended");
+        let m = l.messages(&[]);
+        assert_eq!(m.iter().filter(|x| x.contains("t-x-d-d")).count(), 4, "both delete forms for both lines");
+        std::fs::remove_file(f).ok();
     }
 
     #[test]

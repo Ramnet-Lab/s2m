@@ -122,10 +122,18 @@ async fn triage_loop(d: Arc<Dash>) {
     let mut had_target = false;
     let mut tick = tokio::time::interval(std::time::Duration::from_secs(1) / TRIAGE_HZ);
     let mut n: u32 = 0;
+    let mut sim_was_running = false;
     loop {
         tick.tick().await;
         n = n.wrapping_add(1);
         let cues = d.cues.live();
+        // A sim run just ended: clean every line it drew off TAK.
+        let sim_running = d.sim.run().running;
+        if sim_was_running && !sim_running {
+            let k = d.lobs.lock().expect("lobs").clear_sim();
+            info!(lines = k, "sim ended: removing its lines of bearing from TAK");
+        }
+        sim_was_running = sim_running;
         if n % TRIAGE_HZ == 0 && d.outputs.has("lobs") {
             let msgs = d.lobs.lock().expect("lobs").messages(&cues);
             for m in msgs {

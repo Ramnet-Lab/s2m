@@ -458,15 +458,42 @@ function render(data, force) {
 
 // ---- refreshing ----
 // One /api/live request (devices, CoT tracks, detections, triage, camera, sim)
-// every LIVE_MS, the next only once the last has been drawn so slow moments
-// never pile up. The device list and slow-changing layers once a second.
-const LIVE_MS = 250;
-let liveData = null, slowAt = 0;
+// every LIVE_MS: the data's own rate (the arrays' bearings, s2m's tracks, the
+// simulator and the camera all run at 10 Hz). The next request goes only once
+// the last has been drawn, so slow moments never pile up. The device list and
+// slow-changing layers once a second. Drawing runs at the screen's frame rate
+// (60 fps on a 60 Hz screen): between updates, moving things glide from where
+// they were drawn to their new position (one update interval behind).
+const LIVE_MS = 100;
+let liveData = null, slowAt = 0, lastUpd = 0, updGap = LIVE_MS;
+const anims = new Map();  // layer -> {from, to, t0, dur}
+function glide(layer, lat, lon) {
+  if (!layer._placed || !map.hasLayer(layer)) {  // new or hidden: put it straight there
+    layer.setLatLng([lat, lon]); layer._placed = true; anims.delete(layer); return;
+  }
+  const cur = layer.getLatLng();
+  if (cur.lat === lat && cur.lng === lon) return;
+  anims.set(layer, { from:[cur.lat, cur.lng], to:[lat, lon], t0:performance.now(), dur:updGap });
+}
+function forget(layer) { anims.delete(layer); layer._placed = false; }
+function frame() {
+  const now = performance.now();
+  for (const [l, a] of anims) {
+    const f = Math.min(1, (now - a.t0) / a.dur);
+    l.setLatLng([a.from[0] + (a.to[0] - a.from[0]) * f, a.from[1] + (a.to[1] - a.from[1]) * f]);
+    if (f >= 1) anims.delete(l);
+  }
+  camFrame(now);
+  requestAnimationFrame(frame);
+}
 async function tick(force) {
   try {
     const r = await fetch("/api/live");
     if (!r.ok) throw new Error("HTTP " + r.status);
     const live = liveData = await r.json();
+    const tnow = performance.now();  // how far apart updates come: how long each glide takes
+    if (lastUpd) updGap = Math.min(500, Math.max(50, 0.8 * updGap + 0.2 * (tnow - lastUpd)));
+    lastUpd = tnow;
     const data = live.status, tr = live.tracks || [];
     const slow = force || Date.now() - slowAt >= 1000;
     computeMatches(data, rp ? rpFrame().tracks : tr);  // before render, so the map hides covered devices
@@ -770,6 +797,25 @@ function showLayer(l, on) {
   if (on && !map.hasLayer(l)) l.addTo(map);
   else if (!on && map.hasLayer(l)) map.removeLayer(l);
 }
+function camNow(a, now) {
+  const f = Math.min(1, (now - a.t0) / a.dur);
+  const d = ((a.toPan - a.fromPan + 540) % 360) - 180;  // the short way round
+  return { pan:(a.fromPan + d * f + 360) % 360, len:a.fromLen + (a.toLen - a.fromLen) * f };
+}
+// Each frame: the camera's beam, field of view and icon at the interpolated pan.
+function camFrame(now) {
+  if (!cam2d || !cam2d.anim) return;
+  const o = cam2d, a = o.anim, c = a.c, p = camNow(a, now);
+  if (o.drawnPan === p.pan && o.drawnLen === p.len) return;
+  o.drawnPan = p.pan; o.drawnLen = p.len;
+  o.layers.beam.setLatLngs([[c.lat, c.lon], destPoint(c.lat, c.lon, p.pan, p.len)]);
+  if (o.wedgeOn) {
+    const reach = p.len * 1.15;
+    o.layers.wedge.setLatLngs([[c.lat, c.lon], destPoint(c.lat, c.lon, p.pan - a.fov / 2, reach), destPoint(c.lat, c.lon, p.pan + a.fov / 2, reach)]);
+  }
+  const svg = o.layers.marker.getElement() && o.layers.marker.getElement().querySelector("svg");
+  if (svg) svg.style.transform = `rotate(${p.pan}deg)`;  // turn the icon without rebuilding it
+}
 function updateCamera(cam, tri) {
   const t = tri && tri.target;
   const fm = t && t.framing;
@@ -782,7 +828,7 @@ function updateCamera(cam, tri) {
     : `Camera idle${tri && tri.reason ? ": " + tri.reason : ""}`;
   if ($("camstat").textContent !== stat) $("camstat").textContent = stat;
   if (!cam || !cam.camera) {
-    if (cam2d) { for (const l of Object.values(cam2d.layers)) showLayer(l, false); cam2d = null; }
+    if (cam2d) { for (const l of Object.values(cam2d.layers)) { showLayer(l, false); anims.delete(l); } cam2d = null; }
     return;
   }
   const c = cam.camera;
@@ -805,12 +851,13 @@ function updateCamera(cam, tri) {
   const LOCK_COLOR = "#22c55e", beamCol = lk ? LOCK_COLOR : (fm && !fm.fits ? "#f59e0b" : CAM_COLOR);
   const dist = lk ? lk.range_m : cam.cue ? cam.cue.range_m : null;
   const len = dist ? Math.max(dist * Math.cos(cam.tilt_deg * Math.PI / 180), 80) : 300;
-  L2.beam.setLatLngs([[c.lat, c.lon], destPoint(c.lat, c.lon, cam.pan_deg, len)]);
+  // Where the beam is headed; camFrame swings it there smoothly.
+  const now = performance.now(), cur = o.anim ? camNow(o.anim, now) : { pan:cam.pan_deg, len };
+  o.anim = { c, fromPan:cur.pan, toPan:cam.pan_deg, fromLen:cur.len, toLen:len, t0:now, dur:updGap, fov:cam.fov_h_deg };
   L2.beam.setStyle({ color:beamCol, weight: lk ? 4 : 3 });
   const wedgeOn = !!(cam.fov_h_deg && dist);
+  o.wedgeOn = wedgeOn;
   if (wedgeOn) {
-    const reach = len * 1.15;
-    L2.wedge.setLatLngs([[c.lat, c.lon], destPoint(c.lat, c.lon, cam.pan_deg - cam.fov_h_deg / 2, reach), destPoint(c.lat, c.lon, cam.pan_deg + cam.fov_h_deg / 2, reach)]);
     L2.wedge.setStyle({ fillColor:beamCol, fillOpacity: lk ? 0.2 : 0.1 });
     o.tip = `Camera view ${cam.fov_h_deg}°×${cam.fov_v_deg}° at pan ${cam.pan_deg.toFixed(1)}° tilt ${cam.tilt_deg.toFixed(1)}°`
       + (cam.footprint_m ? ` · covers ${cam.footprint_m[0]}×${cam.footprint_m[1]} m at ${Math.round(dist)} m` : "")
@@ -819,16 +866,11 @@ function updateCamera(cam, tri) {
           + (fm.fits ? " (fits)" : ` (frame ${fm.frame} of ${fm.frames}, ${fm.dwell_s} s each)`) + (fm.in_poi ? " · inside the POI box" : "") : "");
   }
   showLayer(L2.wedge, wedgeOn);
-  if (lk) L2.lock.setLatLng([lk.lat, lk.lon]);
   showLayer(L2.lock, !!lk);
-  if (cam.cue && !lk) L2.cue.setLatLng([cam.cue.lat, cam.cue.lon]);
+  if (lk) glide(L2.lock, lk.lat, lk.lon); else forget(L2.lock);
   showLayer(L2.cue, !!(cam.cue && !lk));
+  if (cam.cue && !lk) glide(L2.cue, cam.cue.lat, cam.cue.lon); else forget(L2.cue);
   L2.marker.setLatLng([c.lat, c.lon]);
-  if (o.pan === null || Math.abs(o.pan - cam.pan_deg) > 0.2) {  // turn the icon without rebuilding it
-    const svg = L2.marker.getElement() && L2.marker.getElement().querySelector("svg");
-    if (svg) svg.style.transform = `rotate(${cam.pan_deg}deg)`;
-    o.pan = cam.pan_deg;
-  }
   const lbl = `${esc(c.name)} · pan ${cam.pan_deg.toFixed(0)}° tilt ${cam.tilt_deg.toFixed(0)}° · ${cam.state}`;
   if (o.lbl !== lbl) { L2.marker.setTooltipContent(lbl); o.lbl = lbl; }
   const ranking = tri && tri.ranking ? `<br>ranking: ${esc(tri.ranking)}` : "";
@@ -920,16 +962,16 @@ function drawCue(o) {
       o.lines = c.sources.map(() => L.polyline([[f.lat, f.lon]], { color:FIX_COL, weight:1.5, dashArray:"4 5", opacity:0.7 }).addTo(map));
     }
     c.sources.forEach((s, i) => o.lines[i].setLatLngs([[s.sensor_lat, s.sensor_lon], [f.lat, f.lon]]));
-    o.layers.circle.setLatLng([f.lat, f.lon]);
+    glide(o.layers.circle, f.lat, f.lon);
     o.layers.circle.setRadius(Math.max(f.err_m, 5));
     o.layers.circle.setStyle({ color: pri ? CAM_COLOR : FIX_COL, weight: pri ? 3 : 2 });
   }
-  o.layers.marker.setLatLng([at.lat, at.lon]);
+  glide(o.layers.marker, at.lat, at.lon);
   const lbl = cueLabel(c);
   if (o.lbl !== lbl) { o.layers.marker.setTooltipContent(lbl); o.lbl = lbl; }
 }
 function removeCue(o) {
-  for (const l of Object.values(o.layers)) showLayer(l, false);
+  for (const l of Object.values(o.layers)) { showLayer(l, false); anims.delete(l); }
   for (const l of o.lines) map.removeLayer(l);
 }
 function updateCues(list) {
@@ -1380,6 +1422,7 @@ let startTab = "status";
 try { startTab = localStorage.getItem("tab") || "status"; } catch (e) {}
 showTab(startTab);
 liveLoop();
+requestAnimationFrame(frame);
 
 // Simulated truth drones on the map: white, with a short trail. Made once
 // per drone and moved each update.
@@ -1406,12 +1449,12 @@ function drawTruth2d(list) {
       if (o.pts.length > 80) o.pts.shift();  // about 20 s
       o.trail.setLatLngs(o.pts);
     }
-    o.m.setLatLng([d.lat, d.lon]);
+    glide(o.m, d.lat, d.lon);
     const lbl = `${d.uid} · ${Math.round(d.agl)} m`;
     if (o.lbl !== lbl) { o.m.setTooltipContent(lbl); o.lbl = lbl; }
   }
   for (const uid of Object.keys(truthObjs)) {
-    if (!seen.has(uid)) { map.removeLayer(truthObjs[uid].m); map.removeLayer(truthObjs[uid].trail); delete truthObjs[uid]; }
+    if (!seen.has(uid)) { anims.delete(truthObjs[uid].m); map.removeLayer(truthObjs[uid].m); map.removeLayer(truthObjs[uid].trail); delete truthObjs[uid]; }
   }
 }
 
