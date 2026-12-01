@@ -412,7 +412,7 @@ async fn fly(st: &Arc<SimState>, tx: mpsc::Sender<Frame>, arrays: Vec<(String, f
                 st.say(format!("{} taken down; {} left", d.uid, alive.iter().filter(|a| **a).count()));
             }
         }
-        if t - truth_at >= 0.5 {
+        if t - truth_at >= 0.1 - 1e-9 {  // truth 10 times a second, so drones glide on the map
             truth_at = t;
             st.set_truth(drones.iter().zip(&alive).filter(|(_, a)| **a).map(|(d, _)| {
                 let (x, y, hae) = d.pos(t);

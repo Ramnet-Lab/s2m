@@ -1,7 +1,9 @@
 //! Lines of bearing for TAK (port of dashboard/lobs.py): one CoT drawing line
 //! (u-d-f) per sensor per s2m track, from the array to s2m's position for the
 //! drone: orange for a single-array bearing (to its plotted point), red from
-//! each array behind a fix. Re-sent every update with a short stale time; a
+//! each array behind a fix. Re-sent every update, good for STALE_S (long
+//! enough for a TAK device whose clock is off by several seconds: lines that
+//! arrive already stale are dropped); a
 //! line whose track or array is gone is deleted (t-x-d-d), repeated for
 //! DELETE_REPEATS updates in case a datagram is lost. The uids sent are kept
 //! on disk, so lines left over from before a restart are deleted too.
@@ -10,7 +12,7 @@ use crate::cue::Cue;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 
-const STALE_S: i64 = 5;
+const STALE_S: i64 = 30;
 const WEIGHT: u32 = 3;
 const DELETE_REPEATS: u32 = 5;
 
@@ -63,7 +65,7 @@ fn lines(cues: &[Cue]) -> BTreeMap<String, Line> {
                 sensor: (s.sensor_lat, s.sensor_lon, s.sensor_hae),
                 end,
                 colour,
-                callsign: format!("LOB {} → {}", s.node.replace("-sensor", ""), short(&c.track)),
+                callsign: format!("LOB {} to {}", s.node.replace("-sensor", ""), short(&c.track)), // plain ASCII for TAK
                 remarks: format!("s2m line of bearing: {} to {} ({what}); az {:.1} el {:.1}", s.node, c.track, s.az_deg, s.el_deg),
             });
         }
@@ -85,17 +87,31 @@ fn cot_line(uid: &str, l: &Line) -> String {
     )
 }
 
-fn cot_delete(uid: &str) -> String {
+/// Ending a line, every way TAK might honour: an expired zero-length copy of
+/// it (overwrites the line, already stale), then the delete in both common
+/// forms. `start`: the line's start and colour, if known.
+fn cot_delete(uid: &str, start: Option<(Pt, i32)>) -> Vec<String> {
     let now = chrono::Utc::now();
-    format!(
-        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><event version="2.0" uid="{u}-delete" type="t-x-d-d" how="h-g-i-g-o" time="{n}" start="{n}" stale="{s}"><point lat="0" lon="0" hae="0" ce="9999999" le="9999999"/><detail><link uid="{u}" relation="none" type="u-d-f"/><__forcedelete/></detail></event>"#,
-        u = esc(uid), n = ts(now), s = ts(now + chrono::Duration::seconds(20)))
+    let past = now - chrono::Duration::seconds(1);
+    let (u, n, s) = (esc(uid), ts(now), ts(now + chrono::Duration::seconds(20)));
+    let mut out = vec![];
+    if let Some((p, col)) = start {
+        let pt = format!("{:.7},{:.7},{:.1}", p.0, p.1, p.2);
+        out.push(format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><event version="2.0" uid="{u}" type="u-d-f" how="m-g" time="{t}" start="{t}" stale="{t}"><point lat="{:.7}" lon="{:.7}" hae="{:.1}" ce="9999999" le="9999999"/><detail><link point="{pt}"/><link point="{pt}"/><strokeColor value="{col}"/><strokeWeight value="1"/></detail></event>"#,
+            p.0, p.1, p.2, t = ts(past)));
+    }
+    out.push(format!(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><event version="2.0" uid="{u}-delete" type="t-x-d-d" how="h-g-i-g-o" time="{n}" start="{n}" stale="{s}"><point lat="0" lon="0" hae="0" ce="9999999" le="9999999"/><detail><link uid="{u}" relation="none" type="u-d-f"/><__forcedelete/></detail></event>"#));
+    out.push(format!(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><event version="2.0" uid="{u}" type="t-x-d-d" how="h-g-i-g-o" time="{n}" start="{n}" stale="{s}"><point lat="0" lon="0" hae="0" ce="9999999" le="9999999"/><detail><link uid="{u}" relation="none" type="none"/><__forcedelete/></detail></event>"#));
+    out
 }
 
 pub struct LobSender {
     file: PathBuf,
-    sent: BTreeSet<String>,
-    deleting: HashMap<String, u32>,
+    /// uid -> (start point, colour) of each line sent last update
+    sent: BTreeMap<String, (Pt, i32)>,
+    /// uid -> (deletes still to send, start point and colour if known)
+    deleting: HashMap<String, (u32, Option<(Pt, i32)>)>,
     saved: Option<BTreeSet<String>>,
 }
 
@@ -103,16 +119,16 @@ impl LobSender {
     /// Lines listed in `file` are left over from before: delete them.
     pub fn new(file: PathBuf) -> Self {
         let left: Vec<String> = super::store::load(&file);
-        Self { file, sent: BTreeSet::new(), deleting: left.into_iter().map(|u| (u, DELETE_REPEATS)).collect(), saved: None }
+        Self { file, sent: BTreeMap::new(), deleting: left.into_iter().map(|u| (u, (DELETE_REPEATS, None))).collect(), saved: None }
     }
 
     /// Delete every line sent (or still being deleted).
     pub fn clear_all(&mut self) -> usize {
-        for u in std::mem::take(&mut self.sent) {
-            self.deleting.insert(u, DELETE_REPEATS);
+        for (u, s) in std::mem::take(&mut self.sent) {
+            self.deleting.insert(u, (DELETE_REPEATS, Some(s)));
         }
         for v in self.deleting.values_mut() {
-            *v = DELETE_REPEATS;
+            v.0 = DELETE_REPEATS;
         }
         self.deleting.len()
     }
@@ -120,15 +136,15 @@ impl LobSender {
     /// This update's messages: the current lines, and deletes for gone ones.
     pub fn messages(&mut self, cues: &[Cue]) -> Vec<String> {
         let now = lines(cues);
-        for u in self.sent.iter().filter(|u| !now.contains_key(*u)) {
-            self.deleting.insert(u.clone(), DELETE_REPEATS);
+        for (u, s) in self.sent.iter().filter(|(u, _)| !now.contains_key(*u)) {
+            self.deleting.insert(u.clone(), (DELETE_REPEATS, Some(*s)));
         }
         for u in now.keys() {
             self.deleting.remove(u);
         }
         let mut msgs: Vec<String> = now.iter().map(|(u, l)| cot_line(u, l)).collect();
-        self.deleting.retain(|u, n| {
-            msgs.push(cot_delete(u));
+        self.deleting.retain(|u, (n, start)| {
+            msgs.extend(cot_delete(u, *start));
             *n -= 1;
             *n > 0
         });
@@ -136,7 +152,7 @@ impl LobSender {
         if self.saved.as_ref() != Some(&keep) && super::store::save(&self.file, &keep).is_ok() {
             self.saved = Some(keep);
         }
-        self.sent = now.into_keys().collect();
+        self.sent = now.into_iter().map(|(u, l)| (u, (l.sensor, l.colour))).collect();
         msgs
     }
 }
@@ -157,8 +173,9 @@ mod tests {
         let f = std::env::temp_dir().join(format!("s2m-lobs-{}.json", std::process::id()));
         super::super::store::save(&f, &vec!["s2m-lob-old-AS1-sensor"]).unwrap();
         let mut l = LobSender::new(f.clone());
+        // A line left over from before a restart: both delete forms, DELETE_REPEATS times.
         let dels: Vec<usize> = (0..DELETE_REPEATS + 1).map(|_| l.messages(&[]).len()).collect();
-        assert_eq!(dels, vec![1, 1, 1, 1, 1, 0]);
+        assert_eq!(dels, vec![2, 2, 2, 2, 2, 0]);
         assert_eq!(super::super::store::load::<Vec<String>>(&f), Vec::<String>::new());
         std::fs::remove_file(f).ok();
     }

@@ -26,6 +26,7 @@ pub fn router(dash: Arc<Dash>) -> Router {
         .route("/3d.html", get(page3d))
         .route("/terrain/{name}", get(terrain))
         .route("/api/status", get(status))
+        .route("/api/live", get(live))
         .route("/api/overlays", get(overlays))
         .route("/api/tracks", get(tracks))
         .route("/api/3d-config", get(view3d))
@@ -50,6 +51,9 @@ pub fn router(dash: Arc<Dash>) -> Router {
                 .service(vendor),
         )
         .layer(tower_http::set_header::SetResponseHeaderLayer::if_not_present(header::CACHE_CONTROL, HeaderValue::from_static("no-store")))
+        // gzip for browsers that take it (JSON shrinks ~5-10x); responses
+        // already gzipped (terrain grids, recordings) are left as they are.
+        .layer(tower_http::compression::CompressionLayer::new())
         .with_state(dash)
 }
 
@@ -96,6 +100,21 @@ async fn terrain(State(d): S, axum::extract::Path(name): axum::extract::Path<Str
         h.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
     }
     r
+}
+
+/// Everything the map shows that changes, in one request: devices, CoT
+/// tracks, s2m's detections (cues), triage, the camera and the sim.
+async fn live(State(d): S) -> Response {
+    let cues = super::Dash::cues_json(&d.cues.live());
+    let v = json!({
+        "status": d.devices.snapshot(&d.pollers),
+        "tracks": d.cot.snapshot(),
+        "cues": cues,
+        "triage": d.triage_latest.lock().expect("triage").clone(),
+        "camera": d.simcam.status(),
+        "sim": d.sim.status(),
+    });
+    json_resp(StatusCode::OK, v)
 }
 
 async fn status(State(d): S) -> Response {

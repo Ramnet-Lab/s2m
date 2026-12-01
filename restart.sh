@@ -1,10 +1,12 @@
 #!/bin/bash
 # Restart the whole s2m app and check it came back:
 #   1. rebuild s2m if its source or Cargo files are newer than the binary
-#   2. restart s2m (SquareHead -> tracks/cues/CoT), wait for its API (:8767)
-#   3. restart the dashboard (monitor.py: map, triage, camera, outputs, sim), wait for it (:8766)
-#   4. print what is running: services, arrays connected, outputs
-# A running sim is stopped by the dashboard restart (its SIM arrays are cleaned up).
+#   2. restart s2m: arrays -> tracks/cues, and the dashboard it serves (map,
+#      triage, camera, outputs, sim; [dashboard] in s2m.toml)
+#   3. wait for its API (:8767) and the dashboard (:8766)
+#   4. print what is running: service, arrays connected, outputs
+# The old Python dashboard service (s2m-dashboard) is stopped if it is still
+# running: s2m serves the dashboard now. A running sim is stopped by the restart.
 # Usage: ./restart.sh            (needs sudo for systemctl)
 #        ./restart.sh --no-build
 set -u
@@ -30,16 +32,18 @@ if [ "${1:-}" != "--no-build" ]; then
     fi
 fi
 
+if systemctl is-active --quiet s2m-dashboard; then
+    say "stopping the old Python dashboard (s2m serves the dashboard now)"
+    sudo systemctl disable --now s2m-dashboard || ok=0
+fi
+
 say "restarting s2m"
 sudo systemctl restart s2m || ok=0
 if wait_http http://127.0.0.1:8767/api/nodes 30; then say "s2m up"; else say "s2m API not answering"; ok=0; fi
-
-say "restarting dashboard"
-sudo systemctl restart s2m-dashboard || ok=0
 if wait_http http://127.0.0.1:8766/api/status 30; then say "dashboard up"; else say "dashboard not answering"; ok=0; fi
 
 echo "---"
-for s in s2m s2m-dashboard; do
+for s in s2m; do
     printf '%-14s %-8s since %s\n' "$s" "$(systemctl is-active $s)" "$(systemctl show -p ActiveEnterTimestamp --value $s)"
 done
 curl -s -m 3 http://127.0.0.1:8767/api/nodes | python3 -c "

@@ -149,6 +149,7 @@ async fn main() -> Result<()> {
     // Live: time out tracks even when no frames arrive. Replay runs on the
     // recording's clock only.
     let live = args.replay.is_none();
+    let mut out_pace = OutPace::new(cfg.fuse.output_interval_s);
     let mut ticker = tokio::time::interval(std::time::Duration::from_secs(1));
     loop {
         let events = tokio::select! {
@@ -169,6 +170,11 @@ async fn main() -> Result<()> {
         for ev in events {
             if let translate::Event::Cue(c) = &ev {
                 cues.put(c);
+            }
+            // The dashboard has every update (via the cues); the outputs at
+            // most one per track per output_interval_s.
+            if !out_pace.pass(&ev) {
+                continue;
             }
             if args.print {
                 println!("{}", output::rest_body(&ev));
@@ -202,4 +208,37 @@ async fn main() -> Result<()> {
 /// time if set, else the defaults.
 fn detections_cot_cfg(c: Option<config::CotCfg>) -> config::CotCfg {
     c.unwrap_or_else(|| toml::from_str("addr = \"\"").expect("default [cot]"))
+}
+
+/// Paces track updates to the outputs: at most one per track per `every`
+/// seconds (track drops always pass, and forget the track).
+struct OutPace {
+    every: std::time::Duration,
+    last: std::collections::HashMap<String, std::time::Instant>,
+}
+
+impl OutPace {
+    fn new(every_s: f64) -> Self {
+        Self { every: std::time::Duration::from_secs_f64(every_s.max(0.0)), last: Default::default() }
+    }
+
+    fn pass(&mut self, ev: &translate::Event) -> bool {
+        let key = match ev {
+            translate::Event::Track(t) => t.uid.clone(),
+            translate::Event::Cue(c) => c.uid.clone(), // s2m-cue-...: paced on its own
+            translate::Event::Drop { uid } => {
+                self.last.remove(uid);
+                self.last.remove(&uid.replacen("s2m-", "s2m-cue-", 1));
+                return true;
+            }
+        };
+        let now = std::time::Instant::now();
+        match self.last.get(&key) {
+            Some(at) if now.duration_since(*at) < self.every => false,
+            _ => {
+                self.last.insert(key, now);
+                true
+            }
+        }
+    }
 }

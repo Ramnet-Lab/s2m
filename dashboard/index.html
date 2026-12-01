@@ -456,26 +456,39 @@ function render(data, force) {
   if (mapReady) updateMarkers(data);
 }
 
+// ---- refreshing ----
+// One /api/live request (devices, CoT tracks, detections, triage, camera, sim)
+// every LIVE_MS, the next only once the last has been drawn so slow moments
+// never pile up. The device list and slow-changing layers once a second.
+const LIVE_MS = 250;
+let liveData = null, slowAt = 0;
 async function tick(force) {
   try {
-    const data = await (await fetch("/api/status")).json();
-    let tr = [];
-    try { tr = await (await fetch("/api/tracks")).json(); } catch (e) {}
+    const r = await fetch("/api/live");
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    const live = liveData = await r.json();
+    const data = live.status, tr = live.tracks || [];
+    const slow = force || Date.now() - slowAt >= 1000;
     computeMatches(data, rp ? rpFrame().tracks : tr);  // before render, so the map hides covered devices
-    render(data, force);
-    if (mapReady && !rp) updateTracks(tr);  // during a replay the recording drives tracks and cues
-    if (mapReady) { try { updateOverlays(await (await fetch("/api/overlays")).json()); } catch (e) {} }
-    if (mapReady && !rp) {
-      try {
-        const [tri, cam] = await Promise.all([fetch("/api/triage").then(r => r.json()), fetch("/api/camera").then(r => r.json())]);
-        priorityTrack = tri.target ? tri.target.track : null;
-        updateCamera(cam, tri);
-      } catch (e) {}
-      poiRefresh();
+    if (slow) { slowAt = Date.now(); render(data, force); }
+    if (mapReady && !rp) {  // during a replay the recording drives tracks, cues and the camera
+      updateTracks(tr);
+      priorityTrack = live.triage && live.triage.target ? live.triage.target.track : null;
+      updateCamera(live.camera, live.triage);
+      updateCues(live.cues || []);
     }
-    if (mapReady && !rp) { try { const r = await fetch("/api/s2m/cues"); if (r.ok) updateCues(await r.json()); } catch (e) {} }
+    if (mapReady && slow) {
+      try { updateOverlays(await (await fetch("/api/overlays")).json()); } catch (e) {}
+      if (!rp) poiRefresh();
+    }
+    if (window.simShow && live.sim) window.simShow(live.sim);
     $("err").style.display = "none";
   } catch (e) { $("err").style.display = "block"; }
+}
+async function liveLoop() {
+  const t0 = Date.now();
+  await tick();
+  setTimeout(liveLoop, Math.max(20, LIVE_MS - (Date.now() - t0)));
 }
 async function save(body) {
   const r = await fetch("/api/devices", { method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body) });
@@ -751,114 +764,188 @@ function camIcon(pan) {
       + `<rect x="6" y="10" width="14" height="11" rx="2" fill="${CAM_COLOR}" stroke="#fff" stroke-width="1.5"/>`
       + `<circle cx="13" cy="15.5" r="3" fill="#0f1419"/></svg>` });
 }
+// The camera's layers, made once and moved each update.
+let cam2d = null;
+function showLayer(l, on) {
+  if (on && !map.hasLayer(l)) l.addTo(map);
+  else if (!on && map.hasLayer(l)) map.removeLayer(l);
+}
 function updateCamera(cam, tri) {
-  if (camLayer) { map.removeLayer(camLayer); camLayer = null; }
   const t = tri && tri.target;
   const fm = t && t.framing;
   const fmText = fm ? ` · band ${fm.band_agl_m[0]}–${fm.band_agl_m[1]} m needs ${fm.need_h_deg.toFixed(1)}×${fm.need_v_deg.toFixed(1)}° of ${fm.fov_h_deg}×${fm.fov_v_deg.toFixed(1)}°`
     + (fm.fits ? " ✓" : ` · frame ${fm.frame}/${fm.frames}`) : "";
   const lk = cam && cam.locked, fp = cam && cam.footprint_m ? ` · frame ${cam.footprint_m[0]}×${cam.footprint_m[1]} m` : "";
-  $("camstat").textContent = !cam || !cam.camera ? ""
+  const stat = !cam || !cam.camera ? ""
     : lk ? `Camera LOCKED on ${lk.name} · ${(lk.range_m / 1000).toFixed(2)} km · ${cam.takedown_s ? `lasing ${Math.min(lk.for_s, cam.takedown_s).toFixed(1)}/${cam.takedown_s} s` : `${lk.for_s.toFixed(0)} s`}${fp}`
     : t ? `Camera → ${t.track.replace(/^s2m-/, "SQH ")} (${t.kind}${t.poi ? `, ${t.dist_m} m from ${t.poi}` : ""}) · ${cam.state}${fmText}${fp}`
     : `Camera idle${tri && tri.reason ? ": " + tri.reason : ""}`;
-  if (!cam || !cam.camera) return;
-  const c = cam.camera, g = L.layerGroup();
+  if ($("camstat").textContent !== stat) $("camstat").textContent = stat;
+  if (!cam || !cam.camera) {
+    if (cam2d) { for (const l of Object.values(cam2d.layers)) showLayer(l, false); cam2d = null; }
+    return;
+  }
+  const c = cam.camera;
+  if (!cam2d) {
+    const o = cam2d = { tip:"", popup:"", lbl:"", pan:null };
+    o.layers = {
+      wedge: L.polygon([[c.lat, c.lon], [c.lat, c.lon], [c.lat, c.lon]], { weight:0, fillOpacity:0.1 }).bindTooltip(() => o.tip, { sticky:true }),
+      beam: L.polyline([[c.lat, c.lon], [c.lat, c.lon]], { weight:3, opacity:0.95 }).addTo(map),
+      lock: L.circleMarker([c.lat, c.lon], { radius:13, color:"#22c55e", weight:3, fill:false }),
+      cue: L.circleMarker([c.lat, c.lon], { radius:8, color:CAM_COLOR, weight:2, fill:false }),
+      marker: L.marker([c.lat, c.lon], { icon:camIcon(0), zIndexOffset:1200 })
+        .bindTooltip("", { permanent:true, direction:"right", offset:[14,0], className:"mklabel trklabel" })
+        .bindPopup(() => o.popup).addTo(map),
+    };
+  }
+  const o = cam2d, L2 = o.layers;
   // The camera's beam and field of view, where it points now: green once it
   // has identified the drone and locked on, amber while stepping along an
   // altitude band too big for one frame, cyan otherwise.
   const LOCK_COLOR = "#22c55e", beamCol = lk ? LOCK_COLOR : (fm && !fm.fits ? "#f59e0b" : CAM_COLOR);
   const dist = lk ? lk.range_m : cam.cue ? cam.cue.range_m : null;
   const len = dist ? Math.max(dist * Math.cos(cam.tilt_deg * Math.PI / 180), 80) : 300;
-  L.polyline([[c.lat, c.lon], destPoint(c.lat, c.lon, cam.pan_deg, len)], { color:beamCol, weight: lk ? 4 : 3, opacity:0.95 }).addTo(g);
-  if (cam.fov_h_deg && dist) {
+  L2.beam.setLatLngs([[c.lat, c.lon], destPoint(c.lat, c.lon, cam.pan_deg, len)]);
+  L2.beam.setStyle({ color:beamCol, weight: lk ? 4 : 3 });
+  const wedgeOn = !!(cam.fov_h_deg && dist);
+  if (wedgeOn) {
     const reach = len * 1.15;
-    L.polygon([[c.lat, c.lon], destPoint(c.lat, c.lon, cam.pan_deg - cam.fov_h_deg / 2, reach), destPoint(c.lat, c.lon, cam.pan_deg + cam.fov_h_deg / 2, reach)],
-      { color:beamCol, weight:0, fillColor:beamCol, fillOpacity: lk ? 0.2 : 0.1 })
-      .bindTooltip(`Camera view ${cam.fov_h_deg}°×${cam.fov_v_deg}° at pan ${cam.pan_deg.toFixed(1)}° tilt ${cam.tilt_deg.toFixed(1)}°`
-        + (cam.footprint_m ? ` · covers ${cam.footprint_m[0]}×${cam.footprint_m[1]} m at ${Math.round(dist)} m` : "")
-        + (lk ? ` · LOCKED on ${esc(lk.name)} for ${lk.for_s.toFixed(0)} s`
-          : fm ? ` · altitude band ${fm.band_agl_m[0]}–${fm.band_agl_m[1]} m needs ${fm.need_h_deg.toFixed(1)}°×${fm.need_v_deg.toFixed(1)}°`
-            + (fm.fits ? " (fits)" : ` (frame ${fm.frame} of ${fm.frames}, ${fm.dwell_s} s each)`) + (fm.in_poi ? " · inside the POI box" : "") : ""),
-        { sticky:true }).addTo(g);
+    L2.wedge.setLatLngs([[c.lat, c.lon], destPoint(c.lat, c.lon, cam.pan_deg - cam.fov_h_deg / 2, reach), destPoint(c.lat, c.lon, cam.pan_deg + cam.fov_h_deg / 2, reach)]);
+    L2.wedge.setStyle({ fillColor:beamCol, fillOpacity: lk ? 0.2 : 0.1 });
+    o.tip = `Camera view ${cam.fov_h_deg}°×${cam.fov_v_deg}° at pan ${cam.pan_deg.toFixed(1)}° tilt ${cam.tilt_deg.toFixed(1)}°`
+      + (cam.footprint_m ? ` · covers ${cam.footprint_m[0]}×${cam.footprint_m[1]} m at ${Math.round(dist)} m` : "")
+      + (lk ? ` · LOCKED on ${esc(lk.name)} for ${lk.for_s.toFixed(0)} s`
+        : fm ? ` · altitude band ${fm.band_agl_m[0]}–${fm.band_agl_m[1]} m needs ${fm.need_h_deg.toFixed(1)}°×${fm.need_v_deg.toFixed(1)}°`
+          + (fm.fits ? " (fits)" : ` (frame ${fm.frame} of ${fm.frames}, ${fm.dwell_s} s each)`) + (fm.in_poi ? " · inside the POI box" : "") : "");
   }
-  if (lk) L.circleMarker([lk.lat, lk.lon], { radius:13, color:LOCK_COLOR, weight:3, fill:false }).addTo(g);
-  if (cam.cue && !lk) {
-    L.circleMarker([cam.cue.lat, cam.cue.lon], { radius:8, color:CAM_COLOR, weight:2, fill:false }).addTo(g);
+  showLayer(L2.wedge, wedgeOn);
+  if (lk) L2.lock.setLatLng([lk.lat, lk.lon]);
+  showLayer(L2.lock, !!lk);
+  if (cam.cue && !lk) L2.cue.setLatLng([cam.cue.lat, cam.cue.lon]);
+  showLayer(L2.cue, !!(cam.cue && !lk));
+  L2.marker.setLatLng([c.lat, c.lon]);
+  if (o.pan === null || Math.abs(o.pan - cam.pan_deg) > 0.2) {  // turn the icon without rebuilding it
+    const svg = L2.marker.getElement() && L2.marker.getElement().querySelector("svg");
+    if (svg) svg.style.transform = `rotate(${cam.pan_deg}deg)`;
+    o.pan = cam.pan_deg;
   }
+  const lbl = `${esc(c.name)} · pan ${cam.pan_deg.toFixed(0)}° tilt ${cam.tilt_deg.toFixed(0)}° · ${cam.state}`;
+  if (o.lbl !== lbl) { L2.marker.setTooltipContent(lbl); o.lbl = lbl; }
   const ranking = tri && tri.ranking ? `<br>ranking: ${esc(tri.ranking)}` : "";
   const cands = tri && tri.candidates && tri.candidates.length
     ? "<br>" + tri.candidates.map(x => `${esc(x.track.replace(/^s2m-/, "SQH "))} ${x.kind} ${x.dist_m} m${x.poi ? " to " + esc(x.poi) : ""}`).join("<br>") : "";
-  L.marker([c.lat, c.lon], { icon:camIcon(cam.pan_deg), zIndexOffset:1200 })
-    .bindTooltip(`${esc(c.name)} · pan ${cam.pan_deg.toFixed(0)}° tilt ${cam.tilt_deg.toFixed(0)}° · ${cam.state}`,
-      { permanent:true, direction:"right", offset:[14,0], className:"mklabel trklabel" })
-    .bindPopup(`<b>${esc(c.name)}</b> (simulated, slews from CoT)<br>pan ${cam.pan_deg.toFixed(1)}°, tilt ${cam.tilt_deg.toFixed(1)}° · ${cam.state}`
-      + (cam.cue ? `<br>cue: ${esc(cam.cue.callsign)}, ${Math.round(cam.cue.range_m)} m` : "")
-      + `<br><span style="color:#888">CoT in on ${esc(cam.listen)} · ${cam.cues_received} received</span>`
-      + (tri && tri.reason ? `<br>triage: ${esc(tri.reason)}` : "") + ranking + cands)
-    .addTo(g);
-  g.addTo(map);
-  camLayer = g;
+  o.popup = `<b>${esc(c.name)}</b> (simulated, slews from CoT)<br>pan ${cam.pan_deg.toFixed(1)}°, tilt ${cam.tilt_deg.toFixed(1)}° · ${cam.state}`
+    + (cam.cue ? `<br>cue: ${esc(cam.cue.callsign)}, ${Math.round(cam.cue.range_m)} m` : "")
+    + `<br><span style="color:#888">CoT in on ${esc(cam.listen)} · ${cam.cues_received} received</span>`
+    + (tri && tri.reason ? `<br>triage: ${esc(tri.reason)}` : "") + ranking + cands;
 }
 
+// One set of layers per detection, made once and reshaped each update; only
+// a detection that starts or ends adds or removes layers.
+const BEARING_COL = "#f97316", FIX_COL = "#dc2626";
+function cueName(c) { return (c.track === priorityTrack ? "★ " : "") + c.track.replace(/^s2m-/, "SQH "); }
+function cueTip(c) {
+  const s = c.sources[0], r = c.ray;
+  return `${esc(cueName(c))} · ${esc(s.node)} az ${s.az_deg.toFixed(1)}° el ${s.el_deg.toFixed(1)}°`
+    + ` · cone ±${(r.az_sigma_deg * r.sigma_multiplier).toFixed(1)}° az, ±${(r.el_sigma_deg * r.sigma_multiplier).toFixed(1)}° el`
+    + ` · out to ${Math.round(r.end.range_m)} m${r.limited_by === "range_model" ? " (array's range model)" : " (max range)"}`;
+}
+function bandTip(c) {
+  const s = c.sources[0], b = c.ray.band;
+  return `${esc(cueName(c))} · altitude band ${Math.round(b.min_agl_m)}–${Math.round(b.max_agl_m)} m above ground`
+    + ` · ${Math.round(b.start.range_m)}–${Math.round(b.end.range_m)} m from ${esc(s.node)}`
+    + (s.sensor_agl_m != null ? ` (array ${Math.round(s.sensor_agl_m)} m above ground)` : "");
+}
+function fixTip(c) {
+  const f = c.fix;
+  return `${esc(cueName(c))} fix from ${esc(c.sources.map(s => s.node).join(", "))} · ±${Math.round(f.err_m)} m · ${Math.round(f.hae)} m HAE ±${Math.round(f.vert_err_m)}`
+    + (f.speed_mps != null ? ` · ${Math.round(f.course_deg)}° ${(f.speed_mps * 1.94384).toFixed(0)} kn` : "");
+}
+function cueAt(c) { return c.kind === "fix" ? c.fix : c.ray.aim; }
+function cueLabel(c) {
+  const at = cueAt(c);
+  const vErr = c.kind === "fix" ? c.fix.vert_err_m : (["estimate", "band"].includes(c.ray.range_source) ? c.ray.aim_vert_err_m : 0);
+  return `${esc(cueName(c))} · ${Math.round(at.hae)}${vErr ? ` ±${Math.round(vErr)}` : ""} m`
+    + (c.kind === "bearing" && !["estimate", "band"].includes(c.ray.range_source) ? " (range?)" : "");
+}
+function cuePopup(c) {
+  const at = cueAt(c), nodes = c.sources.map(s => s.node).join(", ");
+  return `<b>${esc(cueName(c))}</b><br><span style="color:#888">s2m ${c.kind === "fix" ? "fix" : "single-array bearing"} · ${esc(nodes)}</span>`
+    + `<br>${at.lat.toFixed(6)}, ${at.lon.toFixed(6)} · ${Math.round(at.hae)} m HAE`
+    + (c.kind === "bearing" ? (c.ray.range_source === "band" && c.ray.band
+        ? `<br>halfway up the ${Math.round(c.ray.band.min_agl_m)}–${Math.round(c.ray.band.max_agl_m)} m altitude band: ${Math.round(c.ray.aim.range_m)} m along the bearing,`
+          + ` ±${Math.round(c.ray.aim_err_m)} m (an assumed altitude, not a measured range)`
+        : c.ray.range_source === "estimate"
+        ? `<br>range ${Math.round(c.ray.aim.range_m)} m from the array's range model (50% detection distance), ±${Math.round(c.ray.aim_err_m)} m`
+        : `<br>range assumed (${Math.round(c.ray.aim.range_m)} m): position is a guess along the bearing`) : "")
+    + c.sources.filter(s => s.sensor_agl_m != null).map(s => `<br><span style="color:#888">${esc(s.node)}: ${Math.round(s.sensor_hae)} m GPS HAE, ground ${Math.round(s.sensor_ground_hae)} m → ${Math.round(s.sensor_agl_m)} m above ground</span>`).join("");
+}
+function makeCue(c) {
+  const o = { kind:c.kind, c, lbl:"", layers:{}, lines:[] };
+  const mc = c.kind === "fix" ? FIX_COL : BEARING_COL;
+  const icon = L.divIcon({ className:"", iconSize:[16,16], iconAnchor:[8,8],
+    html:`<svg width="16" height="16"><path d="M8 1 L15 8 L8 15 L1 8 Z" fill="${mc}" stroke="#fff" stroke-width="1.5"/></svg>` });
+  const at = cueAt(c);
+  if (c.kind === "bearing") {
+    o.layers.cone = L.polygon([[at.lat, at.lon]], { fillColor:BEARING_COL, fillOpacity:0.15 }).bindTooltip(() => cueTip(o.c), { sticky:true }).addTo(map);
+    o.layers.line = L.polyline([[at.lat, at.lon]], { color:BEARING_COL, weight:2, dashArray:"6 5" }).addTo(map);
+    o.layers.band = L.polyline([[at.lat, at.lon]], { weight:7, opacity:0.75, lineCap:"butt" }).bindTooltip(() => o.c.ray.band ? bandTip(o.c) : "", { sticky:true });
+  } else {
+    o.layers.circle = L.circle([at.lat, at.lon], { radius:5, fillColor:FIX_COL, fillOpacity:0.15 }).bindTooltip(() => fixTip(o.c), { sticky:true }).addTo(map);
+  }
+  o.layers.marker = L.marker([at.lat, at.lon], { icon, zIndexOffset:1100 })
+    .bindTooltip("", { permanent:true, direction:"right", offset:[9,0], className:"mklabel trklabel" })
+    .bindPopup(() => cuePopup(o.c)).addTo(map);
+  return o;
+}
+function drawCue(o) {
+  const c = o.c, pri = c.track === priorityTrack, at = cueAt(c);
+  if (c.kind === "bearing") {
+    const s = c.sources[0], r = c.ray;
+    // The search cone's footprint: from the array out to max range, +- the bearing's azimuth spread.
+    const left = r.points.map(p => destPoint(p.lat, p.lon, s.az_deg - 90, p.half_width_m));
+    const right = r.points.map(p => destPoint(p.lat, p.lon, s.az_deg + 90, p.half_width_m)).reverse();
+    o.layers.cone.setLatLngs([[s.sensor_lat, s.sensor_lon], ...left, ...right]);
+    o.layers.cone.setStyle({ color: pri ? CAM_COLOR : BEARING_COL, weight: pri ? 3 : 1.5 });
+    o.layers.line.setLatLngs([[s.sensor_lat, s.sensor_lon], [r.end.lat, r.end.lon]]);
+    if (r.band) {  // the stretch of bearing inside the altitude band: where the camera looks
+      o.layers.band.setLatLngs([[r.band.start.lat, r.band.start.lon], [r.band.end.lat, r.band.end.lon]]);
+      o.layers.band.setStyle({ color: pri ? CAM_COLOR : BEARING_COL });
+    }
+    showLayer(o.layers.band, !!r.band);
+  } else {
+    const f = c.fix;
+    if (o.lines.length !== c.sources.length) {
+      for (const l of o.lines) map.removeLayer(l);
+      o.lines = c.sources.map(() => L.polyline([[f.lat, f.lon]], { color:FIX_COL, weight:1.5, dashArray:"4 5", opacity:0.7 }).addTo(map));
+    }
+    c.sources.forEach((s, i) => o.lines[i].setLatLngs([[s.sensor_lat, s.sensor_lon], [f.lat, f.lon]]));
+    o.layers.circle.setLatLng([f.lat, f.lon]);
+    o.layers.circle.setRadius(Math.max(f.err_m, 5));
+    o.layers.circle.setStyle({ color: pri ? CAM_COLOR : FIX_COL, weight: pri ? 3 : 2 });
+  }
+  o.layers.marker.setLatLng([at.lat, at.lon]);
+  const lbl = cueLabel(c);
+  if (o.lbl !== lbl) { o.layers.marker.setTooltipContent(lbl); o.lbl = lbl; }
+}
+function removeCue(o) {
+  for (const l of Object.values(o.layers)) showLayer(l, false);
+  for (const l of o.lines) map.removeLayer(l);
+}
 function updateCues(list) {
-  const sig = JSON.stringify([priorityTrack, list.map(c => [c.uid, c.time])]);
-  if (updateCues._sig === sig) return;
-  updateCues._sig = sig;
-  for (const g of Object.values(cueLayers)) map.removeLayer(g);
-  cueLayers = {};
+  const seen = new Set();
   for (const c of list) {
-    const g = L.layerGroup(), pri = c.track === priorityTrack;
-    const name = (pri ? "★ " : "") + c.track.replace(/^s2m-/, "SQH ");
-    const nodes = c.sources.map(s => s.node).join(", ");
-    if (c.kind === "bearing" && c.ray && c.sources.length) {
-      const s = c.sources[0], r = c.ray, col = "#f97316";
-      // The search cone's footprint: from the array out to max range, +- the
-      // bearing's azimuth spread. No point error circle: the range is not known.
-      const left = r.points.map(p => destPoint(p.lat, p.lon, s.az_deg - 90, p.half_width_m));
-      const right = r.points.map(p => destPoint(p.lat, p.lon, s.az_deg + 90, p.half_width_m)).reverse();
-      const tip = `${esc(name)} · ${esc(s.node)} az ${s.az_deg.toFixed(1)}° el ${s.el_deg.toFixed(1)}°`
-        + ` · cone ±${(r.az_sigma_deg * r.sigma_multiplier).toFixed(1)}° az, ±${(r.el_sigma_deg * r.sigma_multiplier).toFixed(1)}° el`
-        + ` · out to ${Math.round(r.end.range_m)} m${r.limited_by === "range_model" ? " (array's range model)" : " (max range)"}`;
-      L.polygon([[s.sensor_lat, s.sensor_lon], ...left, ...right], { color: pri ? CAM_COLOR : col, weight: pri ? 3 : 1.5, fillColor:col, fillOpacity:0.15 })
-        .bindTooltip(tip, { sticky:true }).addTo(g);
-      L.polyline([[s.sensor_lat, s.sensor_lon], [r.end.lat, r.end.lon]], { color:col, weight:2, dashArray:"6 5" }).addTo(g);
-      if (r.band) {
-        // The stretch of bearing inside the altitude band: where the camera looks.
-        const b = r.band;
-        L.polyline([[b.start.lat, b.start.lon], [b.end.lat, b.end.lon]], { color: pri ? CAM_COLOR : col, weight:7, opacity:0.75, lineCap:"butt" })
-          .bindTooltip(`${esc(name)} · altitude band ${Math.round(b.min_agl_m)}–${Math.round(b.max_agl_m)} m above ground`
-            + ` · ${Math.round(b.start.range_m)}–${Math.round(b.end.range_m)} m from ${esc(s.node)}`
-            + (s.sensor_agl_m != null ? ` (array ${Math.round(s.sensor_agl_m)} m above ground)` : ""), { sticky:true }).addTo(g);
-      }
-    } else if (c.kind === "fix" && c.fix) {
-      const f = c.fix, col = "#dc2626";
-      for (const s of c.sources) {
-        L.polyline([[s.sensor_lat, s.sensor_lon], [f.lat, f.lon]], { color:col, weight:1.5, dashArray:"4 5", opacity:0.7 }).addTo(g);
-      }
-      L.circle([f.lat, f.lon], { radius:Math.max(f.err_m, 5), color: pri ? CAM_COLOR : col, weight: pri ? 3 : 2, fillColor:col, fillOpacity:0.15 })
-        .bindTooltip(`${esc(name)} fix from ${esc(nodes)} · ±${Math.round(f.err_m)} m · ${Math.round(f.hae)} m HAE ±${Math.round(f.vert_err_m)}`
-          + (f.speed_mps != null ? ` · ${Math.round(f.course_deg)}° ${(f.speed_mps * 1.94384).toFixed(0)} kn` : ""), { sticky:true }).addTo(g);
-    } else continue;
-    // The s2m track itself: our processed position, labelled like other tracks.
-    const at = c.kind === "fix" ? c.fix : c.ray.aim, mc = c.kind === "fix" ? "#dc2626" : "#f97316";
-    const vErr = c.kind === "fix" ? c.fix.vert_err_m : (["estimate", "band"].includes(c.ray.range_source) ? c.ray.aim_vert_err_m : 0);
-    const icon = L.divIcon({ className:"", iconSize:[16,16], iconAnchor:[8,8],
-      html:`<svg width="16" height="16"><path d="M8 1 L15 8 L8 15 L1 8 Z" fill="${mc}" stroke="#fff" stroke-width="1.5"/></svg>` });
-    L.marker([at.lat, at.lon], { icon, zIndexOffset:1100 })
-      .bindTooltip(`${esc(name)} · ${Math.round(at.hae)}${vErr ? ` ±${Math.round(vErr)}` : ""} m`
-        + (c.kind === "bearing" && !["estimate", "band"].includes(c.ray.range_source) ? " (range?)" : ""), { permanent:true, direction:"right", offset:[9,0], className:"mklabel trklabel" })
-      .bindPopup(`<b>${esc(name)}</b><br><span style="color:#888">s2m ${c.kind === "fix" ? "fix" : "single-array bearing"} · ${esc(nodes)}</span>`
-        + `<br>${at.lat.toFixed(6)}, ${at.lon.toFixed(6)} · ${Math.round(at.hae)} m HAE`
-        + (c.kind === "bearing" ? (c.ray.range_source === "band" && c.ray.band
-            ? `<br>halfway up the ${Math.round(c.ray.band.min_agl_m)}–${Math.round(c.ray.band.max_agl_m)} m altitude band: ${Math.round(c.ray.aim.range_m)} m along the bearing,`
-              + ` ±${Math.round(c.ray.aim_err_m)} m (an assumed altitude, not a measured range)`
-            : c.ray.range_source === "estimate"
-            ? `<br>range ${Math.round(c.ray.aim.range_m)} m from the array's range model (50% detection distance), ±${Math.round(c.ray.aim_err_m)} m`
-            : `<br>range assumed (${Math.round(c.ray.aim.range_m)} m): position is a guess along the bearing`) : "")
-        + c.sources.filter(s => s.sensor_agl_m != null).map(s => `<br><span style="color:#888">${esc(s.node)}: ${Math.round(s.sensor_hae)} m GPS HAE, ground ${Math.round(s.sensor_ground_hae)} m → ${Math.round(s.sensor_agl_m)} m above ground</span>`).join(""))
-      .addTo(g);
-    g.addTo(map); cueLayers[c.uid] = g;
+    const ok = (c.kind === "bearing" && c.ray && c.sources.length) || (c.kind === "fix" && c.fix);
+    if (!ok) continue;
+    seen.add(c.uid);
+    let o = cueLayers[c.uid];
+    if (o && o.kind !== c.kind) { removeCue(o); o = null; }  // a bearing became a fix (or back)
+    if (!o) o = cueLayers[c.uid] = makeCue(c);
+    o.c = c;
+    drawCue(o);
+  }
+  for (const uid of Object.keys(cueLayers)) {
+    if (!seen.has(uid)) { removeCue(cueLayers[uid]); delete cueLayers[uid]; }
   }
 }
 
@@ -1031,15 +1118,19 @@ function updateTracks(data) {
     if (m._sig !== sig) { m.setIcon(trackIcon(t)); m._sig = sig; }
     const label = t._devName || t.name;  // prefer our custom name over the TAK serial
     if (m._lbl !== label) { m.setTooltipContent(esc(label)); m._lbl = label; }
-    const kn = t.speed != null ? ` · ${(t.speed * 1.94384).toFixed(0)} kn` : "";
-    const hdg = t.course != null ? `<br>hdg ${Math.round(t.course)}°${kn}` : "";
-    const alt = t.hae ? `<br>alt ${Math.round(t.hae)} m` : "";
-    const portal = t._portal
-      ? `<br><a class="portal" href="${esc(t._portal)}" target="_blank" rel="noopener">Open node portal ↗</a>`
-      : "";
-    const sub = t._devName ? `${esc(t.name)} · ${esc(t.type)}` : esc(t.type);
-    m.bindPopup(`<b>${esc(label)}</b><br><span style="color:#888">${sub}</span>`
-      + `<br>${t.affil} ${t.dim}${hdg}${alt}${portal}`);
+    m._t = t;
+    if (!m._pop) {  // built when opened, from the latest update
+      m._pop = true;
+      m.bindPopup(() => {
+        const t = m._t, label = t._devName || t.name;
+        const kn = t.speed != null ? ` · ${(t.speed * 1.94384).toFixed(0)} kn` : "";
+        const hdg = t.course != null ? `<br>hdg ${Math.round(t.course)}°${kn}` : "";
+        const alt = t.hae ? `<br>alt ${Math.round(t.hae)} m` : "";
+        const portal = t._portal ? `<br><a class="portal" href="${esc(t._portal)}" target="_blank" rel="noopener">Open node portal ↗</a>` : "";
+        const sub = t._devName ? `${esc(t.name)} · ${esc(t.type)}` : esc(t.type);
+        return `<b>${esc(label)}</b><br><span style="color:#888">${sub}</span><br>${t.affil} ${t.dim}${hdg}${alt}${portal}`;
+      });
+    }
   }
   for (const uid of Object.keys(trackMarkers)) {
     if (!present.has(uid)) { map.removeLayer(trackMarkers[uid]); delete trackMarkers[uid]; }
@@ -1288,49 +1379,60 @@ setInterval(s2mTick, 2000);
 let startTab = "status";
 try { startTab = localStorage.getItem("tab") || "status"; } catch (e) {}
 showTab(startTab);
-tick();
-setInterval(tick, 1000);
+liveLoop();
 
-// Simulated truth drones on the map: white, with a short trail.
-let truthLayer = null;
-const truthTrails = {};
+// Simulated truth drones on the map: white, with a short trail. Made once
+// per drone and moved each update.
+const truthObjs = {};
 function drawTruth2d(list) {
   if (typeof map === "undefined" || !mapReady) return;
-  if (truthLayer) { map.removeLayer(truthLayer); truthLayer = null; }
-  const live = new Set(list.map(d => d.uid));
-  for (const k of Object.keys(truthTrails)) if (!live.has(k)) delete truthTrails[k];
-  if (!list.length || rp) return;
-  const g = L.layerGroup();
-  for (const d of list) {
-    const tr = truthTrails[d.uid] = (truthTrails[d.uid] || []).concat([[d.lat, d.lon]]).slice(-40);
-    if (tr.length > 1) L.polyline(tr, { color:"#f8fafc", weight:1.5, opacity:0.6, dashArray:"2 4", interactive:false }).addTo(g);
-    L.circleMarker([d.lat, d.lon], { radius:6, color:"#0f172a", weight:2, fillColor:"#f8fafc", fillOpacity:1 })
-      .bindTooltip(`${d.uid} · ${Math.round(d.agl)} m`, { permanent:true, direction:"left", offset:[-8,0], className:"mklabel trklabel" })
-      .bindPopup(`<b>${esc(d.name)}</b> (simulated truth: where it really is; not sent as CoT)<br>${d.lat.toFixed(6)}, ${d.lon.toFixed(6)}`
-        + `<br>${Math.round(d.agl)} m above ground (${Math.round(d.hae)} m HAE) · ${d.speed_mps.toFixed(0)} m/s`)
-      .addTo(g);
+  const seen = new Set();
+  for (const d of (rp ? [] : list)) {
+    seen.add(d.uid);
+    let o = truthObjs[d.uid];
+    if (!o) {
+      o = truthObjs[d.uid] = { pts:[], lbl:"", d,
+        trail: L.polyline([], { color:"#f8fafc", weight:1.5, opacity:0.6, dashArray:"2 4", interactive:false }).addTo(map) };
+      o.m = L.circleMarker([d.lat, d.lon], { radius:6, color:"#0f172a", weight:2, fillColor:"#f8fafc", fillOpacity:1 })
+        .bindTooltip("", { permanent:true, direction:"left", offset:[-8,0], className:"mklabel trklabel" })
+        .bindPopup(() => `<b>${esc(o.d.name)}</b> (simulated truth: where it really is; not sent as CoT)<br>${o.d.lat.toFixed(6)}, ${o.d.lon.toFixed(6)}`
+          + `<br>${Math.round(o.d.agl)} m above ground (${Math.round(o.d.hae)} m HAE) · ${o.d.speed_mps.toFixed(0)} m/s`)
+        .addTo(map);
+    }
+    o.d = d;
+    const last = o.pts[o.pts.length - 1];
+    if (!last || last[0] !== d.lat || last[1] !== d.lon) {
+      o.pts.push([d.lat, d.lon]);
+      if (o.pts.length > 80) o.pts.shift();  // about 20 s
+      o.trail.setLatLngs(o.pts);
+    }
+    o.m.setLatLng([d.lat, d.lon]);
+    const lbl = `${d.uid} · ${Math.round(d.agl)} m`;
+    if (o.lbl !== lbl) { o.m.setTooltipContent(lbl); o.lbl = lbl; }
   }
-  g.addTo(map);
-  truthLayer = g;
+  for (const uid of Object.keys(truthObjs)) {
+    if (!seen.has(uid)) { map.removeLayer(truthObjs[uid].m); map.removeLayer(truthObjs[uid].trail); delete truthObjs[uid]; }
+  }
 }
 
 // Simulated drones the camera has taken down: a red cross for 20 s.
-let killLayer = null;
+const killObjs = {};
 function drawKills2d(kills) {
   if (typeof map === "undefined" || !mapReady) return;
-  if (killLayer) { map.removeLayer(killLayer); killLayer = null; }
-  const now = Date.now() / 1000, recent = kills.filter(k => now - k.t < 20);
-  if (!recent.length || rp) return;
-  const g = L.layerGroup();
-  for (const k of recent)
-    L.marker([k.lat, k.lon], { icon:L.divIcon({ className:"", iconSize:[18,18], iconAnchor:[9,9],
-      html:`<svg width="18" height="18"><path d="M3 3 L15 15 M15 3 L3 15" stroke="#ef4444" stroke-width="3.5" stroke-linecap="round"/></svg>` }), zIndexOffset:1300 })
-      .bindTooltip(`${esc(k.uid)} down`, { permanent:true, direction:"right", offset:[10,0], className:"mklabel trklabel" }).addTo(g);
-  g.addTo(map);
-  killLayer = g;
+  const now = Date.now() / 1000, seen = new Set();
+  for (const k of (rp ? [] : kills.filter(k => now - k.t < 20))) {
+    const key = k.uid + "@" + k.t;
+    seen.add(key);
+    if (!killObjs[key]) killObjs[key] = L.marker([k.lat, k.lon], { icon:L.divIcon({ className:"", iconSize:[18,18], iconAnchor:[9,9],
+        html:`<svg width="18" height="18"><path d="M3 3 L15 15 M15 3 L3 15" stroke="#ef4444" stroke-width="3.5" stroke-linecap="round"/></svg>` }), zIndexOffset:1300 })
+      .bindTooltip(`${esc(k.uid)} down`, { permanent:true, direction:"right", offset:[10,0], className:"mklabel trklabel" }).addTo(map);
+  }
+  for (const key of Object.keys(killObjs)) {
+    if (!seen.has(key)) { map.removeLayer(killObjs[key]); delete killObjs[key]; }
+  }
 }
 
-// ---- Sim: a swarm of simulated drones through the live system (samples/sim_live.py),
+// ---- Sim: a swarm of simulated drones through the live system (s2m's simulator),
 // until each is taken down by the camera or Stop is pressed. Truth comes from
 // the dashboard, never CoT.
 (function () {
@@ -1383,8 +1485,8 @@ function drawKills2d(kills) {
       alert("Sim: " + e.message);
     }
   });
+  window.simShow = show;  // the live refresh (tick) hands over the sim's state
   poll();
-  setInterval(poll, 1000);
 })();
 </script>
 </body>

@@ -329,11 +329,14 @@ pub struct FuseCfg {
     pub target_speed_mps: f64,
     /// At most one output per track per this many seconds.
     pub interval_s: f64,
+    /// At most one update per track per this many seconds to the outputs
+    /// (TAK CoT, MEDUSA, REST); the dashboard gets every update (interval_s).
+    pub output_interval_s: f64,
 }
 
 impl Default for FuseCfg {
     fn default() -> Self {
-        Self { window_s: 2.0, confirm_s: 0.5, hold_s: 1.0, coast_s: 5.0, target_speed_mps: 15.0, interval_s: 0.5 }
+        Self { window_s: 2.0, confirm_s: 0.5, hold_s: 1.0, coast_s: 5.0, target_speed_mps: 15.0, interval_s: 0.5, output_interval_s: 0.5 }
     }
 }
 

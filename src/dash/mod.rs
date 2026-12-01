@@ -72,7 +72,7 @@ impl Dash {
     }
 
     /// The live cues as JSON, as the pages and recordings have them.
-    fn cues_json(cues: &[crate::cue::Cue]) -> Vec<Value> {
+    pub fn cues_json(cues: &[crate::cue::Cue]) -> Vec<Value> {
         cues.iter().filter_map(|c| serde_json::to_value(c).ok()).collect()
     }
 }
@@ -112,16 +112,21 @@ fn seed_outputs(dir: &std::path::Path) -> Vec<Value> {
     seed
 }
 
-/// Once a second: lines of bearing to the "lobs" outputs; pick the camera's
-/// target and send it (only it) to the "camera" outputs.
+/// Camera triage TRIAGE_HZ times a second: pick the camera's target and send
+/// it (only it) to the "camera" outputs. Lines of bearing to the "lobs"
+/// outputs once a second.
+const TRIAGE_HZ: u32 = 4;
+
 async fn triage_loop(d: Arc<Dash>) {
     let mut tri = triage::Triage::default();
     let mut had_target = false;
-    let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs(1) / TRIAGE_HZ);
+    let mut n: u32 = 0;
     loop {
         tick.tick().await;
+        n = n.wrapping_add(1);
         let cues = d.cues.live();
-        if d.outputs.has("lobs") {
+        if n % TRIAGE_HZ == 0 && d.outputs.has("lobs") {
             let msgs = d.lobs.lock().expect("lobs").messages(&cues);
             for m in msgs {
                 d.outputs.send("lobs", m.as_bytes());
