@@ -33,6 +33,11 @@ pub fn router(dash: Arc<Dash>) -> Router {
         .route("/api/devices", axum::routing::post(device_upsert).delete(device_del))
         .route("/api/sample-gps", axum::routing::post(sample_gps))
         .route("/api/outputs", get(outputs_list).post(output_upsert).delete(output_del))
+        .route("/api/triage", get(triage))
+        .route("/api/camera", get(camera))
+        .route("/api/events", get(events))
+        .route("/api/events/{id}", get(event))
+        .route("/api/lobs/clear", axum::routing::post(lobs_clear))
         .nest_service(
             "/vendor",
             tower::ServiceBuilder::new()
@@ -236,4 +241,28 @@ async fn output_del(State(d): S, Query(q): Query<IdQ>) -> Response {
         Ok(()) => json_resp(StatusCode::OK, json!({ "ok": true })),
         Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     }
+}
+
+async fn triage(State(d): S) -> Response {
+    json_resp(StatusCode::OK, d.triage_latest.lock().expect("triage").clone())
+}
+
+async fn camera(State(d): S) -> Response {
+    json_resp(StatusCode::OK, d.simcam.status())
+}
+
+async fn events(State(d): S) -> Response {
+    json_resp(StatusCode::OK, d.recorder.list())
+}
+
+async fn event(State(d): S, axum::extract::Path(id): axum::extract::Path<String>) -> Response {
+    match d.recorder.get_gz(&id) {
+        Some(b) => ([(header::CONTENT_TYPE, "application/json"), (header::CONTENT_ENCODING, "gzip")], b).into_response(),
+        None => err(StatusCode::NOT_FOUND, "no such event"),
+    }
+}
+
+async fn lobs_clear(State(d): S) -> Response {
+    let n = d.lobs.lock().expect("lobs").clear_all();
+    json_resp(StatusCode::OK, json!({ "ok": true, "deleting": n }))
 }

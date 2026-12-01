@@ -113,6 +113,7 @@ async fn main() -> Result<()> {
         }
     };
     let ground = terrain::Ground::new(terrain, cfg.cue.floor_m);
+    let dash_ground = ground.clone();
     let mut translator = translate::Translator::new(&cfg, reg.clone(), ground);
 
 
@@ -128,7 +129,7 @@ async fn main() -> Result<()> {
                 true => cfg.dashboard.dir.clone(),
                 false => args.config.parent().unwrap_or(std::path::Path::new(".")).join(&cfg.dashboard.dir),
             };
-            Some(dash::spawn(cfg.dashboard.clone(), dir, api::routes(reg.clone(), frames_tx.clone(), cues.clone())).await?)
+            Some(dash::spawn(cfg.dashboard.clone(), dir, api::routes(reg.clone(), frames_tx.clone(), cues.clone()), cues.clone(), dash_ground.clone()).await?)
         }
         false => None,
     };

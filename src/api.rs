@@ -25,6 +25,12 @@ use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
 pub struct Cues(Arc<Mutex<BTreeMap<String, Cue>>>);
 
 impl Cues {
+    /// Cues not yet stale.
+    pub fn live(&self) -> Vec<Cue> {
+        let now = chrono::Utc::now();
+        self.0.lock().unwrap().values().filter(|c| c.stale > now).cloned().collect()
+    }
+
     pub fn put(&self, c: &Cue) {
         let mut m = self.0.lock().unwrap();
         m.insert(c.uid.clone(), c.clone());

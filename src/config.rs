@@ -227,6 +227,13 @@ pub struct DashCfg {
     pub cot_port: u16,
     pub cot_iface: String,
     pub cot_stale_s: f64,
+    /// The sim camera's CoT port (camera.sim in settings.local.json).
+    pub simcam_port: u16,
+    /// Detection event recordings: folder (in `dir`), how many kept, pre-roll and tail.
+    pub events_dir: PathBuf,
+    pub events_keep: usize,
+    pub event_pre_s: f64,
+    pub event_post_s: f64,
 }
 
 impl Default for DashCfg {
@@ -248,6 +255,11 @@ impl Default for DashCfg {
             cot_port: env("COT_PORT", "6969").parse().unwrap_or(6969),
             cot_iface: env("COT_IFACE", ""),
             cot_stale_s: env("COT_STALE_SEC", "60").parse().unwrap_or(60.0),
+            simcam_port: env("SIMCAM_PORT", "18999").parse().unwrap_or(18999),
+            events_dir: env("EVENTS_DIR", "events").into(),
+            events_keep: env("EVENTS_KEEP", "500").parse().unwrap_or(500),
+            event_pre_s: env("EVENT_PRE_S", "15").parse().unwrap_or(15.0),
+            event_post_s: env("EVENT_POST_S", "15").parse().unwrap_or(15.0),
         }
     }
 }
