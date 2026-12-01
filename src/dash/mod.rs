@@ -6,6 +6,7 @@
 //! vendor libraries and the JSON stores are shared with the Python dashboard
 //! while both exist.
 
+pub mod cot_in;
 pub mod devices;
 pub mod http;
 pub mod pollers;
@@ -23,6 +24,7 @@ pub struct Dash {
     pub dir: PathBuf,
     pub devices: Arc<devices::Devices>,
     pub pollers: Arc<pollers::Pollers>,
+    pub cot: Arc<cot_in::CotIn>,
 }
 
 impl Dash {
@@ -35,7 +37,12 @@ impl Dash {
 pub async fn spawn(cfg: DashCfg, dir: PathBuf) -> Result<Arc<Dash>> {
     let devices = devices::Devices::load(&dir.join("devices.json"))?;
     let pollers = pollers::Pollers::new(dir.join("sensor_gps.json"));
-    let dash = Arc::new(Dash { cfg, dir, devices, pollers });
+    let cot = cot_in::CotIn::new(cfg.cot_stale_s);
+    let dash = Arc::new(Dash { cfg, dir, devices, pollers, cot });
+    if dash.cfg.cot_listen {
+        let iface = dash.cfg.cot_iface.parse().unwrap_or(std::net::Ipv4Addr::UNSPECIFIED);
+        tokio::spawn(cot_in::listen(dash.cot.clone(), dash.cfg.cot_group, dash.cfg.cot_port, iface));
+    }
     dash.devices.start_pinging().await;
     if dash.cfg.pollers {
         let c = &dash.cfg;

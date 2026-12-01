@@ -27,6 +27,7 @@ pub fn router(dash: Arc<Dash>) -> Router {
         .route("/terrain/{name}", get(terrain))
         .route("/api/status", get(status))
         .route("/api/overlays", get(overlays))
+        .route("/api/tracks", get(tracks))
         .route("/api/3d-config", get(view3d))
         .route("/api/poi", get(poi_list).post(poi_add).delete(poi_del))
         .route("/api/devices", axum::routing::post(device_upsert).delete(device_del))
@@ -97,6 +98,10 @@ async fn status(State(d): S) -> Response {
 async fn sample_gps(State(d): S) -> Response {
     let r = super::pollers::refresh_sensor_gps(&d.pollers, &d.devices, d.cfg.sensor_api_port).await;
     json_resp(StatusCode::OK, r)
+}
+
+async fn tracks(State(d): S) -> Response {
+    json_resp(StatusCode::OK, Value::Array(d.cot.snapshot()))
 }
 
 async fn overlays(State(d): S) -> Response {

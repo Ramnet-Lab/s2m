@@ -219,6 +219,14 @@ pub struct DashCfg {
     pub sensor_api_port: u16,
     /// Sample every array's GPS once at startup (else only on Refresh).
     pub sample_gps_at_start: bool,
+    /// CoT ingest for the map: the TAK SA multicast group and port, the
+    /// interface address to join on ("" = default; env COT_IFACE), and how
+    /// long an unseen track stays.
+    pub cot_listen: bool,
+    pub cot_group: std::net::Ipv4Addr,
+    pub cot_port: u16,
+    pub cot_iface: String,
+    pub cot_stale_s: f64,
 }
 
 impl Default for DashCfg {
@@ -235,6 +243,11 @@ impl Default for DashCfg {
             radio_password: env("RADIO_PASSWORD", "password"),
             sensor_api_port: 8888,
             sample_gps_at_start: true,
+            cot_listen: env("COT_LISTEN", "1") != "0",
+            cot_group: env("COT_GROUP", "239.2.3.1").parse().unwrap_or(std::net::Ipv4Addr::new(239, 2, 3, 1)),
+            cot_port: env("COT_PORT", "6969").parse().unwrap_or(6969),
+            cot_iface: env("COT_IFACE", ""),
+            cot_stale_s: env("COT_STALE_SEC", "60").parse().unwrap_or(60.0),
         }
     }
 }
