@@ -222,8 +222,11 @@
   setInterval(armPoll, 2000);
 
   /** After `anchor` (the Record button), in the order of a test:
-   *  ARM, Take-off, Land, DISARM, Event. */
+   *  Test SOP, ARM, Take-off, Land, DISARM, Event. */
   function buttons(anchor, cls) {
+    // Test SOP sits just left of ARM.
+    const sop = document.getElementById("sopBtn");
+    if (sop) { anchor.after(sop); anchor = sop; }
     for (const kind of ["arm", "takeoff", "land", "disarm", "event"]) {
       if (kind === "arm" || kind === "disarm") {
         const a = armButton(kind === "arm", cls);
