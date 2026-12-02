@@ -165,6 +165,7 @@ mod tests {
             speed_mps: (kind == "fused").then_some(15.0),
             range_source: if kind == "fused" { "triangulated" } else { "assumed" },
             range_max_m: None,
+            band_agl_m: None,
             confidence: 0.9,
             sources: vec![Source {
                 node: "north".into(),

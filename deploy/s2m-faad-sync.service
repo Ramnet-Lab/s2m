@@ -1,0 +1,10 @@
+[Unit]
+Description=s2m: let FAAD send CoT on any UDP port (firewall set from the FAAD output)
+After=nftables.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/s2m-faad-sync
+
+[Install]
+WantedBy=multi-user.target

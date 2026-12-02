@@ -136,7 +136,7 @@ pub fn cue(t: &Track, cfg: &CueCfg, noise: &BearingCfg, ground: &Ground, interva
     let base = t.uid.strip_prefix("s2m-").unwrap_or(&t.uid);
     let (kind, ray, fix) = match (t.kind, t.sources.first()) {
         ("single", Some(s)) => {
-            let mut r = ray(s, cfg, noise, ground, t.range_max_m, t.range_source);
+            let mut r = ray(s, cfg, noise, ground, t.range_max_m, t.range_source, t.band_agl_m);
             (r.aim_err_m, r.aim_vert_err_m) = (t.ce_m, t.le_m);
             ("bearing", Some(r), None)
         }
@@ -178,7 +178,7 @@ fn span(cfg: &CueCfg, model_max: Option<f64>) -> (f64, f64, &'static str) {
     (cfg.min_range_m.min(max * 0.5), max, by)
 }
 
-fn ray(s: &translate::Source, cfg: &CueCfg, noise: &BearingCfg, ground: &Ground, model_max: Option<f64>, range_source: &'static str) -> Ray {
+fn ray(s: &translate::Source, cfg: &CueCfg, noise: &BearingCfg, ground: &Ground, model_max: Option<f64>, range_source: &'static str, band_agl: Option<[f64; 2]>) -> Ray {
     let (az, el) = (s.abs_azimuth_deg, s.abs_elevation_deg);
     let (sensor_lat, sensor_lon, sensor_hae) = (s.sensor.lat, s.sensor.lon, s.sensor.hae);
     let az_sigma = noise.azimuth_sigma.at(el);
@@ -221,7 +221,7 @@ fn ray(s: &translate::Source, cfg: &CueCfg, noise: &BearingCfg, ground: &Ground,
         end: points[RAY_POINTS - 1],
         aim: at(s.range_m.clamp(min, max)),
         points,
-        band: cfg.band_agl_m.and_then(|[lo, hi]| {
+        band: band_agl.or(cfg.band_agl_m).and_then(|[lo, hi]| {
             let (r0, rm, r1) = terrain::band(ground, sensor, az, el, min, max, lo, hi)?;
             Some(Band { min_agl_m: lo, max_agl_m: hi, start: at(r0), mid: at(rm), end: at(r1) })
         }),
@@ -265,6 +265,7 @@ mod tests {
             speed_mps: None,
             range_source: "assumed",
             range_max_m: None,
+            band_agl_m: None,
             confidence: 0.9,
             sources: vec![translate::Source {
                 node: "n".into(),

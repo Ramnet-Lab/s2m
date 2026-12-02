@@ -24,6 +24,13 @@ struct Active {
     tracks: BTreeSet<String>,
     nodes: BTreeSet<String>,
     kinds: BTreeSet<String>,
+    /// Named recording (Record button, a replayed flight): runs from begin()
+    /// to end() as one event, whatever the detections do.
+    label: Option<String>,
+    /// Raw array recording made alongside it (replay-<raw>.jsonl), if any.
+    raw: Option<String>,
+    /// Operator marks: {"t", "kind" (takeoff/land/event), "note"}.
+    marks: Vec<Value>,
 }
 
 pub struct Recorder {
@@ -41,7 +48,7 @@ fn meta(ev: &Active, recording: bool) -> Value {
     json!({"id": ev.id, "start": t(ev.frames.first()), "end": t(ev.frames.last()),
            "detect_start": ev.first_cue, "detect_end": ev.last_cue,
            "tracks": ev.tracks, "nodes": ev.nodes, "kinds": ev.kinds,
-           "frames": ev.frames.len(), "recording": recording})
+           "frames": ev.frames.len(), "recording": recording, "label": ev.label, "raw": ev.raw, "marks": ev.marks})
 }
 
 fn gz(v: &Value) -> Vec<u8> {
@@ -98,9 +105,84 @@ impl Recorder {
         };
         for m in old {
             if let Some(id) = m["id"].as_str() {
-                let _ = std::fs::remove_file(self.path(id, ".json.gz"));
-                let _ = std::fs::remove_file(self.path(id, ".meta.json"));
+                self.remove_files(id);
             }
+        }
+    }
+
+    fn remove_files(&self, id: &str) {
+        for ext in [".json.gz", ".meta.json", ".truth.json", ".replay.json"] {
+            let _ = std::fs::remove_file(self.path(id, ext));
+        }
+    }
+
+    /// Delete a finished event. Err if it is the one recording now or unknown.
+    pub fn delete(&self, id: &str) -> Result<(), &'static str> {
+        if !valid_id(id) {
+            return Err("no such event");
+        }
+        if self.active.lock().expect("active").as_ref().is_some_and(|e| e.id == id) {
+            return Err("that event is still recording: stop it first");
+        }
+        let mut idx = self.index.lock().expect("index");
+        let n = idx.len();
+        idx.retain(|m| m["id"].as_str() != Some(id));
+        if idx.len() == n && !self.path(id, ".json.gz").exists() {
+            return Err("no such event");
+        }
+        drop(idx);
+        self.remove_files(id);
+        Ok(())
+    }
+
+    /// Delete all (clean house): every finished event, and any other event
+    /// file in the folder. The one recording now, if any, is kept. How many
+    /// events were deleted.
+    pub fn delete_all(&self) -> usize {
+        let active = self.active.lock().expect("active").as_ref().map(|e| e.id.clone());
+        let n = std::mem::take(&mut *self.index.lock().expect("index")).len();
+        for e in std::fs::read_dir(&self.dir).into_iter().flatten().flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            let id = name.split('.').next().unwrap_or("");
+            if valid_id(id) && name.len() > id.len() && Some(id) != active.as_deref() && e.file_type().is_ok_and(|t| t.is_file()) {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+        n
+    }
+
+    /// Add an operator mark to the event recording now. Its id, if any.
+    pub fn mark(&self, m: Value) -> Option<String> {
+        let mut act = self.active.lock().expect("active");
+        let ev = act.as_mut()?;
+        ev.marks.push(m);
+        Some(ev.id.clone())
+    }
+
+    /// Start a named recording now (ends any automatic event in progress).
+    pub fn begin(&self, now: f64, label: &str, raw: Option<String>) -> String {
+        let prev = {
+            let mut act = self.active.lock().expect("active");
+            let id = self.new_id(now);
+            let frames = self.ring.lock().expect("ring").iter().cloned().collect();
+            let ev = Active { id, frames, first_cue: now, last_cue: now, tracks: BTreeSet::new(), nodes: BTreeSet::new(),
+                              kinds: BTreeSet::new(), label: Some(label.to_string()), raw, marks: vec![] };
+            act.replace(ev)
+        };
+        if let Some(p) = prev {
+            self.write(p);
+        }
+        self.active.lock().expect("active").as_ref().map(|e| e.id.clone()).unwrap_or_default()
+    }
+
+    /// Finish the named recording `id` (if it is the one running) and save it.
+    pub fn end(&self, id: &str) {
+        let done = {
+            let mut act = self.active.lock().expect("active");
+            if act.as_ref().is_some_and(|e| e.id == id) { act.take() } else { None }
+        };
+        if let Some(ev) = done {
+            self.write(ev);
         }
     }
 
@@ -121,7 +203,8 @@ impl Recorder {
             let has_cues = !cues.is_empty();
             if act.is_none() && has_cues {
                 *act = Some(Active { id: self.new_id(now), frames: self.ring.lock().expect("ring").iter().cloned().collect(),
-                                     first_cue: now, last_cue: now, tracks: BTreeSet::new(), nodes: BTreeSet::new(), kinds: BTreeSet::new() });
+                                     first_cue: now, last_cue: now, tracks: BTreeSet::new(), nodes: BTreeSet::new(), kinds: BTreeSet::new(),
+                                     label: None, raw: None, marks: vec![] });
             } else if let Some(ev) = act.as_mut() {
                 ev.frames.push(frame);
             }
@@ -137,7 +220,7 @@ impl Recorder {
                     }
                 }
                 let start = ev.frames.first().and_then(|f| f["t"].as_f64()).unwrap_or(now);
-                if now - ev.last_cue >= self.post_s || now - start >= MAX_S {
+                if ev.label.is_none() && (now - ev.last_cue >= self.post_s || now - start >= MAX_S) {
                     done = act.take();
                 }
             }
@@ -188,7 +271,35 @@ mod tests {
         assert_eq!((l[0]["recording"].as_bool(), l[0]["nodes"][0].as_str()), (Some(false), Some("A-sensor")));
         assert!(l[0]["start"].as_f64().unwrap() <= 1001.0, "pre-roll kept");
         assert!(r.get_gz(l[0]["id"].as_str().unwrap()).is_some() && r.get_gz("../etc").is_none());
+        let id = l[0]["id"].as_str().unwrap().to_string();
+        assert!(r.delete(&id).is_ok() && r.list().as_array().unwrap().is_empty() && r.get_gz(&id).is_none());
+        assert!(r.delete(&id).is_err());
+        let live = r.begin(2000.0, "T", None);
+        assert_eq!(r.mark(json!({"t": 2000.5, "kind": "takeoff", "note": "up"})), Some(live.clone()));
+        assert!(r.delete(&live).is_err(), "recording now");
+        r.end(&live);
+        assert_eq!(r.list()[0]["marks"][0]["note"], "up");
         std::fs::remove_dir_all(dir).ok();
         assert!(valid_id("20261201-093345") && valid_id("20261201-093345-2") && !valid_id("2026-12-01"));
+    }
+
+    #[test]
+    fn delete_all_keeps_the_one_recording() {
+        let dir = std::env::temp_dir().join(format!("s2m-rec-all-{}", std::process::id()));
+        let r = Recorder::new(dir.clone(), 2.0, 1.0, 5);
+        for t in [1000.0, 2000.0] {
+            let id = r.begin(t, "done", None);
+            r.end(&id);
+        }
+        std::fs::write(dir.join("20261130-010203.json.gz"), b"").unwrap(); // an event file not in the index
+        std::fs::write(dir.join("notes.txt"), b"keep").unwrap();
+        let live = r.begin(3000.0, "live", None);
+        assert_eq!(r.delete_all(), 2);
+        let l = r.list();
+        assert_eq!((l.as_array().unwrap().len(), l[0]["id"].as_str()), (1, Some(live.as_str())), "only the one recording now");
+        assert!(!dir.join("20261130-010203.json.gz").exists() && dir.join("notes.txt").exists());
+        r.end(&live);
+        assert!(r.get_gz(&live).is_some(), "saved when it ends");
+        std::fs::remove_dir_all(dir).ok();
     }
 }

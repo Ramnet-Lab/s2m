@@ -1,4 +1,5 @@
 mod api;
+mod arm;
 mod config;
 mod cot;
 mod cue;
@@ -69,6 +70,14 @@ async fn main() -> Result<()> {
         None => None,
     };
 
+    // The dashboard's folder, and the ARM / DISARM switch kept there (no
+    // dashboard: always armed).
+    let dash_dir = match cfg.dashboard.dir.is_absolute() {
+        true => cfg.dashboard.dir.clone(),
+        false => args.config.parent().unwrap_or(std::path::Path::new(".")).join(&cfg.dashboard.dir),
+    };
+    let arm = arm::Arm::load(cfg.dashboard.enabled.then(|| dash_dir.join("arm.json")));
+
     let (tx, mut rx) = mpsc::channel::<Frame>(1024);
     // The dashboard's simulator feeds SIM arrays in here. Only taken with the
     // dashboard on: a replay ends when every sender is gone.
@@ -90,6 +99,17 @@ async fn main() -> Result<()> {
         }
         None => registry::Registry::new(true, tx),
     };
+    // Disarmed: the arrays' websockets closed (set before the device list is read).
+    {
+        let (reg, mut rx) = (reg.clone(), arm.subscribe());
+        reg.set_armed(*rx.borrow_and_update());
+        tokio::spawn(async move {
+            while rx.changed().await.is_ok() {
+                let on = *rx.borrow_and_update();
+                reg.set_armed(on);
+            }
+        });
+    }
     // Sensors come from the dashboard's device list, kept in step as it changes.
     {
         let path = match cfg.sensors.devices_file.is_absolute() {
@@ -117,6 +137,9 @@ async fn main() -> Result<()> {
     };
     let ground = terrain::Ground::new(terrain, cfg.cue.floor_m);
     let dash_ground = ground.clone();
+    // Replayed flights (REPLAY- arrays) get a tracker of their own: they never
+    // fuse with live detections.
+    let mut replay_tr = translate::Translator::new(&cfg, reg.clone(), ground.clone());
     let mut translator = translate::Translator::new(&cfg, reg.clone(), ground);
 
 
@@ -127,13 +150,7 @@ async fn main() -> Result<()> {
     // s2m's API under /api/s2m, and s2m's track CoT goes straight to its
     // "All detections" outputs.
     let dashboard = match cfg.dashboard.enabled {
-        true => {
-            let dir = match cfg.dashboard.dir.is_absolute() {
-                true => cfg.dashboard.dir.clone(),
-                false => args.config.parent().unwrap_or(std::path::Path::new(".")).join(&cfg.dashboard.dir),
-            };
-            Some(dash::spawn(cfg.dashboard.clone(), dir, api::routes(reg.clone(), frames_tx.clone(), cues.clone()), cues.clone(), dash_ground.clone(), sim_tx.clone().expect("taken when enabled")).await?)
-        }
+        true => Some(dash::spawn(cfg.dashboard.clone(), dash_dir.clone(), arm.clone(), api::routes(reg.clone(), frames_tx.clone(), cues.clone()), cues.clone(), dash_ground.clone(), sim_tx.clone().expect("taken when enabled"), frames_tx.clone()).await?),
         false => None,
     };
     let detections_fmt = detections_cot_cfg(cot_fmt);
@@ -160,20 +177,38 @@ async fn main() -> Result<()> {
                     w.write_all(b"\n")?;
                     w.flush()?;
                 }
-                let events = translator.handle(&frame);
+                let events = if frame.node.starts_with(dash::replay::PREFIX) { replay_tr.handle(&frame) } else { translator.handle(&frame) };
                 let _ = frames_tx.send(Arc::new(frame)); // Err only means no viewers
                 events
             }
-            _ = ticker.tick(), if live => translator.tick(chrono::Utc::now()),
+            _ = ticker.tick(), if live => {
+                let now = chrono::Utc::now();
+                let mut e = translator.tick(now);
+                e.extend(replay_tr.tick(now));
+                e
+            }
             _ = tokio::signal::ctrl_c() => { info!("shutting down"); break }
         };
         for ev in events {
             if let translate::Event::Cue(c) = &ev {
                 cues.put(c);
             }
+            // Disarmed: the map only (a sim or re-track), nothing sent out.
+            if !arm.armed() {
+                continue;
+            }
             // The dashboard has every update (via the cues); the outputs at
             // most one per track per output_interval_s.
             if !out_pace.pass(&ev) {
+                continue;
+            }
+            // Replayed flights: map (cues) and event recorder only.
+            let id = match &ev {
+                translate::Event::Track(t) => t.uid.as_str(),
+                translate::Event::Drop { uid } => uid.as_str(),
+                translate::Event::Cue(c) => c.uid.as_str(),
+            };
+            if dash::replay::is_replay(id) {
                 continue;
             }
             if args.print {

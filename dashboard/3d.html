@@ -34,6 +34,7 @@
   #coord .sub { color:var(--muted); font-size:12px; }
   #orbit { display:none; color:#fff; background:var(--accent); border-radius:6px; padding:4px 8px; font-size:13px; }
   #orbit button { margin-left:6px; padding:1px 7px; }
+  #recBtn.on { background:#dc2626; color:#fff; border-color:#dc2626; }
   /* events panel + replay bar (as on the 2D map) */
   #evPanel { display:none; position:absolute; z-index:10; top:70px; right:10px; bottom:84px; width:320px;
     max-width:calc(100% - 20px); background:rgba(26,33,41,.95); border:1px solid var(--line); border-radius:10px;
@@ -50,6 +51,27 @@
   .badge.fix { background:#dc2626; color:#fff; } .badge.bearing { background:#f97316; color:#111; }
   .badge.rec { background:#ef4444; color:#fff; }
   .evempty { color:var(--muted); padding:14px 12px; font-size:13px; }
+  .badge.gps { background:#f8fafc; color:#0f172a; }
+  .evsecrow { display:flex; align-items:center; justify-content:space-between; gap:8px; }
+  .evsecrow .delall { font:inherit; font-size:11px; font-weight:600; letter-spacing:0; text-transform:none; color:#fca5a5; background:transparent;
+    border:1px solid #7f1d1d; border-radius:5px; padding:2px 8px; cursor:pointer; }
+  .evsec { padding:7px 12px; font-size:11px; font-weight:700; letter-spacing:.06em; text-transform:uppercase;
+    color:var(--muted); background:rgba(255,255,255,.03); border-bottom:1px solid var(--line); }
+  .ev .lbl { color:#93c5fd; }
+  .ev .acts { margin-top:5px; display:flex; gap:6px; flex-wrap:wrap; }
+  .ev .acts a, .ev .acts button { font:inherit; font-size:12px; padding:2px 8px; border-radius:5px; border:1px solid var(--line);
+    background:var(--card); color:var(--text); text-decoration:none; cursor:pointer; }
+  .ev .acts .go { background:var(--accent); border-color:var(--accent); }
+  #rtBar { display:none; position:absolute; z-index:11; left:10px; right:10px; bottom:30px; padding:8px 12px;
+    background:rgba(26,33,41,.95); border:1px solid #93c5fd; border-radius:10px; align-items:center; gap:10px; flex-wrap:wrap; }
+  #rtBar.open { display:flex; }
+  #rtBar button, #rtBar select { font:inherit; color:var(--text); background:var(--card); border:1px solid var(--line);
+    border-radius:6px; padding:5px 12px; cursor:pointer; }
+  #rtBar button.primary { background:var(--accent); border-color:var(--accent); }
+  #rtSlider { flex:1; min-width:140px; accent-color:#93c5fd; }
+  #rtTime { font:600 13px/1.2 ui-monospace, monospace; white-space:nowrap; }
+  #rtTitle { color:var(--muted); font-size:12px; width:100%; }
+  .rtbadge { background:#93c5fd; color:#0f172a; font-weight:700; font-size:11px; padding:2px 7px; border-radius:4px; letter-spacing:.05em; }
   #replayBar { display:none; position:absolute; z-index:10; left:10px; right:10px; bottom:30px; padding:8px 12px;
     background:rgba(26,33,41,.95); border:1px solid var(--line); border-radius:10px; align-items:center; gap:10px; flex-wrap:wrap; }
   #replayBar.open { display:flex; }
@@ -60,6 +82,14 @@
   #rpTime { font:600 13px/1.2 ui-monospace, monospace; white-space:nowrap; }
   #rpTitle { color:var(--muted); font-size:12px; width:100%; }
   .rpbadge { background:#ef4444; color:#fff; font-weight:700; font-size:11px; padding:2px 7px; border-radius:4px; }
+  #mapClock { position:absolute; z-index:12; top:66px; left:50%; transform:translateX(-50%); pointer-events:none;
+    background:rgba(15,20,25,.88); border:1px solid rgba(255,255,255,.18); border-radius:8px; padding:5px 12px;
+    display:flex; align-items:baseline; gap:10px; color:#f8fafc; white-space:nowrap; }
+  #mapClock .cd { font:600 12px/1 -apple-system, system-ui, sans-serif; color:#cbd5e1; }
+  #mapClock .ct { font:700 20px/1 ui-monospace, "SF Mono", Menlo, Consolas, monospace; letter-spacing:.02em; font-variant-numeric:tabular-nums; }
+  #mapClock .ct small { font-size:14px; color:#cbd5e1; }
+  #mapClock .cm { font:700 10px/1 -apple-system, system-ui, sans-serif; letter-spacing:.08em; padding:3px 6px; border-radius:4px; background:#16a34a; color:#fff; }
+  #mapClock .cm.REPLAY { background:#ef4444; } #mapClock .cm.RE-TRACK { background:#93c5fd; color:#0f172a; } #mapClock .cm.REC { background:#dc2626; }
 </style>
 </head>
 <body>
@@ -72,6 +102,8 @@
   <button id="fitAll" title="Fly to all arrays">All arrays</button>
   <button id="evToggle" title="Recorded detection events: replay them in 3D">◷ Events</button>
   <button id="simBtn" title="Run a simulated swarm">▶ Sim</button>
+  <button id="recBtn" title="Record every array's raw data under a name, for replay through the tracker">● Record</button>
+  <button onclick="window.open('/sop','_blank')" title="How to capture a test: step-by-step SOP and checklist">📋 Test SOP</button>
   <span id="orbit">Orbiting the point you double-clicked: drag to rotate<button id="orbitOff" title="Stop orbiting (Esc)">✕</button></span>
   <span class="legend">
     <span><span class="sw" style="background:var(--bearing)"></span>one array: search volume + likely region</span>
@@ -87,8 +119,9 @@
 </div>
 <div id="err"></div>
 <div id="coord" title="Click to copy again"></div>
+<div id="mapClock"><span class="cm" id="clkMode">LIVE</span><span class="cd" id="clkDate"></span><span class="ct" id="clkTime"></span></div>
 <div id="evPanel">
-  <div class="evhead"><span>Detection events</span><button id="evClose" title="Close">✕</button></div>
+  <div class="evhead"><span>Detection events</span><button id="evGpsAll" class="tkGpsAll" title="Upload GPS that covers several tests: one file per source for the whole day (each tracker's CSV, the drone's flight logs). Each is cut onto every flight recording and detection event in its time span. Pick several files at once.">⇪ GPS to all</button><button id="evClose" title="Close">✕</button></div>
   <div id="evList"><div class="evempty">Loading…</div></div>
 </div>
 <div id="replayBar">
@@ -100,6 +133,16 @@
   <select id="rpSpeed" title="Playback speed"><option value="1">1×</option><option value="2">2×</option><option value="4">4×</option><option value="0.5">½×</option></select>
   <div id="rpTitle"></div>
 </div>
+<div id="rtBar">
+  <span class="rtbadge">RE-TRACK</span>
+  <button class="primary" id="rtPlay" title="Pause / resume">❚❚</button>
+  <button id="rtStop" title="Stop the re-track (its event is saved)">■ Stop</button>
+  <input type="range" id="rtSlider" min="0" max="1" step="1" value="0" title="Jump to a point in the flight">
+  <span id="rtTime"></span>
+  <select id="rtSpeed" title="Re-track speed"><option value="0.5">½×</option><option value="1" selected>1×</option><option value="2">2×</option><option value="4">4×</option><option value="8">8×</option></select>
+  <div id="rtTitle"></div>
+</div>
+<script src="/testkit.js"></script>
 <script>
 "use strict";
 const $ = id => document.getElementById(id);
@@ -363,6 +406,7 @@ const SQH_MARK = "M15 0L27 7.2L27 11.3L23.7 10.65L15 6.3Z M15 0L15 1.8L3.6 8.8L3
 const svgUrl = svg => "data:image/svg+xml;charset=utf-8," + encodeURIComponent(svg);
 const sqhImg = c => svgUrl(`<svg xmlns="http://www.w3.org/2000/svg" width="34" height="34" viewBox="-2 -2 34 34">`
   + `<path d="${SQH_MARK}" fill-rule="evenodd" fill="${c}" stroke="#fff" stroke-width="2.2" stroke-linejoin="round" paint-order="stroke"/></svg>`);
+const faadImg = c => svgUrl(`<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><polygon points="10,1 19,10 10,19 1,10" fill="${c}" stroke="#f97316" stroke-width="3"/></svg>`);
 const dotImg = c => svgUrl(`<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><circle cx="8" cy="8" r="6" fill="${c}" stroke="#fff" stroke-width="2"/></svg>`);
 const squareImg = c => svgUrl(`<svg xmlns="http://www.w3.org/2000/svg" width="15" height="15"><rect x="1.5" y="1.5" width="12" height="12" fill="${c}" stroke="#fff" stroke-width="1.5"/></svg>`);
 
@@ -411,10 +455,10 @@ function drawNodes(devs, tracks) {
     const c = sensor ? (COLOR[d.status] || COLOR.pending) : (AFFIL_COLOR[t.affil] || "#eab308");
     const g = ground(t.lat, t.lon), h = t.hae != null ? Math.max(disp(t.hae), g + 1) : g + 2;
     nodeDs.entities.add({ name: d ? d.name : t.name, position:C.Cartesian3.fromDegrees(t.lon, t.lat, h),
-      billboard:{ image: sensor ? sqhImg(c) : t.dim === "ground" ? squareImg(c) : dotImg(c),
-        width: sensor ? 26 : 14, height: sensor ? 26 : 14, disableDepthTestDistance:Number.POSITIVE_INFINITY },
-      label: labelStyle(d ? d.name : t.name, 2500),
-      description:`${t.type} · ${t.affil} ${t.dim}` + (t.hae != null ? ` · ${Math.round(t.hae)} m HAE` : "") });
+      billboard:{ image: sensor ? sqhImg(c) : t.src === "faad" ? faadImg(c) : t.dim === "ground" ? squareImg(c) : dotImg(c),
+        width: sensor ? 26 : t.src === "faad" ? 20 : 14, height: sensor ? 26 : t.src === "faad" ? 20 : 14, disableDepthTestDistance:Number.POSITIVE_INFINITY },
+      label: labelStyle((t.src === "faad" ? "FAAD · " : "") + (d ? d.name : t.name), 2500),
+      description:(t.src === "faad" ? `FAAD track${t.from ? " from " + t.from : ""} · ` : "") + `${t.type} · ${t.affil} ${t.dim}` + (t.hae != null ? ` · ${Math.round(t.hae)} m HAE` : "") });
   }
   nodeDs.entities.resumeEvents();
   if (!fitted && located.length) { fitted = true; fitAll(); }
@@ -694,7 +738,12 @@ function rpShow() {
     priorityTrack = f.triage && f.triage.target ? f.triage.target.track : null;
     drawNodes(devices, f.tracks); cues = f.cues; drawCues(f.cues); drawCamera(f.simcam || null, f.triage || null);
   }
+  const tr = rp.truth ? truthAt(rp.truth, rp.t) : (f.truth || []);
+  const tsig = tr.map(d => d.uid + d.lat.toFixed(6) + d.lon.toFixed(6)).join();
+  if (tsig !== rp.tsig) { rp.tsig = tsig; drawTruth3d(tr, true); }
   $("rpSlider").value = rp.t - m.start;
+  TK.follow("rp", m.marks, rp.t);
+  TK.ticks($("rpSlider"), m.marks, m.start, m.end - m.start);
   const rel = rp.t - m.detect_start;
   $("rpTime").textContent = `${hhmmss(rp.t)} · ` + (rel < 0 ? `${(-rel).toFixed(1)} s before detection`
     : rp.t <= m.detect_end ? `detection +${rel.toFixed(1)} s` : `${(rp.t - m.detect_end).toFixed(1)} s after detection`);
@@ -722,7 +771,9 @@ async function rpStart(id) {
   } catch (e) { alert("Could not load event: " + e.message); return; }
   if (!ev.frames.length) return;
   clearInterval(rpTimer);
-  rp = { meta:ev.meta, frames:ev.frames, t:ev.meta.start, playing:false, speed:+$("rpSpeed").value, shown:null };
+  rp = { meta:ev.meta, frames:ev.frames, t:ev.meta.start, playing:false, speed:+$("rpSpeed").value, shown:null, truth:null, tsig:"" };
+  TK.reset("rp");
+  try { const tr = await fetch("/api/events/" + encodeURIComponent(id) + "/truth"); if (tr.ok) rp.truth = (await tr.json()).points; } catch (e) {}
   $("rpSlider").max = ev.meta.end - ev.meta.start;
   const m = ev.meta;
   $("rpTitle").textContent = `Event ${hhmmss(m.start)}–${hhmmss(m.end)} · ${m.nodes.join(", ") || "no arrays"} · `
@@ -736,30 +787,160 @@ async function rpStart(id) {
 function rpStop() {
   clearInterval(rpTimer);
   rp = null;
+  drawTruth3d([], true);
   $("replayBar").classList.remove("open");
   nodeSig = ""; cueSig = "";
   evRender();
   tick();
 }
+let flights = [], replayState = {};
+const mmssT = s => `${String(Math.floor(s / 60)).padStart(2, "0")}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
+function flightRows() {
+  if (!flights.length) return "";
+  const rs = replayState || {};
+  return `<div class="evsec">Flight recordings (raw array data)</div>` + flights.map(f => {
+    const dur = f.start && f.end ? ` · ${mmssT(f.end - f.start)}` : "";
+    const day = f.start ? new Date(f.start * 1000).toLocaleDateString([], { month:"short", day:"numeric" }) + " " + hhmmss(f.start) : f.name;
+    const on = rs.running && rs.name === f.name;
+    const act = on ? `<button data-rtstop="1">■ Stop re-track</button>`
+      : `<button class="go" data-rt="${esc(f.name)}" title="Feed this recording into s2m now, tracked by the current tracker. Map and event list only: nothing goes to TAK, FAAD or the camera.">▶ Re-track</button>`;
+    return `<div class="ev" style="cursor:default"><div class="t"><span class="lbl">${esc(f.label)}</span>${f.truth ? '<span class="badge gps">GPS</span>' : ""}</div>
+      <div class="m">${day}${dur} · ${f.frames != null ? f.frames + " frames · " : ""}${f.mb} MB</div>${TK.summary(f.marks)}
+      <div class="acts">${act}<a href="/api/replay/${encodeURIComponent(f.name)}/raw" download title="Download the raw array data: every websocket frame from every real array, as received (JSON lines)">⬇ Raw data</a><button data-gps="/api/replay/${encodeURIComponent(f.name)}/truth" title="Upload the drone's GPS log (CSV, or flight-log JSON) for this recording">⇪ GPS</button>${on ? "" : `<button class="del" data-del="/api/replay/${encodeURIComponent(f.name)}" data-what="${esc('the recording "' + f.label + '"')}" title="Delete this recording">🗑 Delete</button>`}</div></div>`;
+  }).join("");
+}
+// The "Detection events" sub-header, with Delete all for the events below it.
+function evSecHead() {
+  const n = evList.filter(m => !m.recording).length;
+  return `<div class="evsec evsecrow"><span>Detection events</span>${n ? `<button class="delall" data-delall="1" title="Delete every detection event below (one still recording is kept). Flight recordings are not touched.">🗑 Delete all</button>` : ""}</div>`;
+}
 function evRender() {
   const sel = rp && rp.meta.id;
-  $("evList").innerHTML = evList.length ? evList.map(m => {
+  $("evList").innerHTML = flightRows() + evSecHead() + (evList.length ? evList.map(m => {
     const kinds = m.kinds.map(k => `<span class="badge ${esc(k)}">${k === "fix" ? "fix" : "bearing"}</span>`).join("");
     const day = new Date(m.start * 1000).toLocaleDateString([], { month:"short", day:"numeric" });
+    const span = m.label ? `${mmssT((m.end || m.start) - m.start)} recorded` : `${Math.round(m.detect_end - m.detect_start)} s detected`;
     return `<div class="ev${m.id === sel ? " sel" : ""}" data-ev="${esc(m.id)}">
-      <div class="t">${day} ${hhmmss(m.detect_start)}${kinds}${m.recording ? '<span class="badge rec">REC</span>' : ""}</div>
-      <div class="m">${Math.round(m.detect_end - m.detect_start)} s detected · ${m.tracks.length} track${m.tracks.length === 1 ? "" : "s"} · ${esc(m.nodes.join(", ") || "?")}</div>
+      <div class="t">${m.label ? `<span class="lbl">${esc(m.label)}</span><br>` : ""}${day} ${hhmmss(m.label ? m.start : m.detect_start)}${kinds}${m.truth ? '<span class="badge gps">GPS</span>' : ""}${m.recording ? '<span class="badge rec">REC</span>' : ""}</div>
+      <div class="m">${span} · ${m.tracks.length} track${m.tracks.length === 1 ? "" : "s"} · ${esc(m.nodes.join(", ") || "?")}</div>${TK.summary(m.marks)}
+      <div class="acts"><a href="/api/events/${encodeURIComponent(m.id)}?download=1" download title="Download this event (gzipped JSON)">⬇ Download</a><button data-gps="/api/events/${encodeURIComponent(m.id)}/truth" title="Upload the drone's GPS log (CSV, or flight-log JSON) for this event">⇪ GPS</button>${m.recording ? "" : `<button class="del" data-del="/api/events/${encodeURIComponent(m.id)}" data-what="${esc("this event" + (m.label ? ' "' + m.label + '"' : ""))}" title="Delete this event">🗑 Delete</button>`}</div>
     </div>`;
-  }).join("") : `<div class="evempty">No detection events yet. Each one is recorded from 15 s before a detection to 15 s after it ends.</div>`;
+  }).join("") : `<div class="evempty">No detection events yet. Each one is recorded from 15 s before a detection to 15 s after it ends.</div>`);
 }
 async function evRefresh() {
   if (!$("evPanel").classList.contains("open")) return;
-  try { evList = await (await fetch("/api/events")).json(); } catch (e) { return; }
+  try {
+    const [e, f] = await Promise.all([fetch("/api/events"), fetch("/api/replay")]);
+    evList = await e.json();
+    const fr = await f.json();
+    flights = fr.flights || []; replayState = fr;
+  } catch (e) { return; }
   evRender();
 }
+function gpsUpload(url) {
+  const inp = document.createElement("input");
+  inp.type = "file"; inp.accept = ".csv,.json,text/csv,text/plain,application/json";
+  inp.onchange = async () => {
+    const f = inp.files[0];
+    if (!f) return;
+    try {
+      const r = await fetch(url + "?file=" + encodeURIComponent(f.name), { method:"POST", headers:{ "Content-Type":"text/csv" }, body: await f.text() });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(j.error || "HTTP " + r.status);
+      alert(`GPS attached: ${j.points} points in the time window.`);
+    } catch (e) { alert("GPS upload: " + e.message); }
+    evRefresh();
+  };
+  inp.click();
+}
+async function retrack(name, stop) {
+  try {
+    const r = await fetch(stop ? "/api/replay/stop" : "/api/replay", { method:"POST", headers:{ "Content-Type":"application/json" },
+      body: stop ? null : JSON.stringify({ name, speed: 1 }) });
+    if (!r.ok && r.status !== 409) throw new Error((await r.json().catch(() => ({}))).error || "HTTP " + r.status);
+  } catch (e) { alert("Re-track: " + e.message); }
+  evRefresh(); replayPoll();
+}
+// GPS truth at time t (as on the 2D map).
+function truthAt(points, t) {
+  const by = {};
+  for (const p of points) (by[p.name] = by[p.name] || []).push(p);
+  const out = [];
+  for (const [n, ps] of Object.entries(by)) {
+    let lo = 0, hi = ps.length;
+    while (lo < hi) { const mid = (lo + hi) >> 1; if (ps[mid].t <= t) lo = mid + 1; else hi = mid; }
+    if (lo === 0 || lo === ps.length) continue;
+    const a = ps[lo - 1], b = ps[lo];
+    if (b.t - a.t > 5) continue;
+    const f = (t - a.t) / (b.t - a.t), L = (x, y) => x + f * (y - x);
+    out.push({ uid:"GPS " + n, name:n + " (GPS truth)", lat:L(a.lat, b.lat), lon:L(a.lon, b.lon), hae:L(a.hae, b.hae),
+      agl:(a.agl != null && b.agl != null) ? L(a.agl, b.agl) : L(a.hae, b.hae), speed_mps:b.speed || 0, gps:true });
+  }
+  return out;
+}
+// ---- the re-track bar (a recording fed through the tracker) ----
+let rtDrag = false;
+function rtBarShow(st) {
+  const on = !!(st && st.running) && !rp;
+  $("rtBar").classList.toggle("open", on);
+  if (!on) return;
+  const f = flights.find(x => x.name === st.name);
+  Object.assign(rtClock, { base: f && f.start ? f.start + (st.at_s || 0) : 0, at: performance.now(), speed: st.speed || 1, paused: !!st.paused });
+  $("rtSlider").max = Math.max(1, Math.round(st.span_s || 1));
+  if (!rtDrag) $("rtSlider").value = Math.round(st.at_s || 0);
+  $("rtPlay").textContent = st.paused ? "▶" : "❚❚";
+  $("rtTime").textContent = `${mmssT(st.at_s || 0)} / ${mmssT(st.span_s || 0)}${st.paused ? " · paused" : ""}`;
+  if (document.activeElement !== $("rtSpeed")) $("rtSpeed").value = String(st.speed || 1);
+  const mk = st.marks || [], mt0 = mk.length ? mk[0].t - mk[0].at_s : 0;  // the recording's first frame time
+  TK.follow("rt", mk, mt0 + (st.at_s || 0));
+  TK.ticks($("rtSlider"), mk, mt0, st.span_s || 0);
+  $("rtTitle").textContent = `${f ? f.label : st.name} through the current tracker${f && f.start ? " · flown " + hhmmss(f.start + (st.at_s || 0)) : ""}`
+    + ` · map only (not sent to TAK, FAAD or the camera) · recorded as an event${(st.truth || []).length ? " · coloured points = GPS truth, one colour per source" : ""}`;
+}
+async function rtControl(body) {
+  try { const r = await fetch("/api/replay/control", { method:"POST", headers:{ "Content-Type":"application/json" }, body: JSON.stringify(body) });
+        if (r.ok) rtBarShow(await r.json()); } catch (e) {}
+}
+async function replayPoll() {
+  try {
+    const st = await (await fetch("/api/replay")).json();
+    const was = replayState && replayState.running;
+    flights = st.flights || flights;
+    replayState = st;
+    window.replayTruth = (st.running && st.truth) || [];
+    rtBarShow(st);
+    if ($("evPanel").classList.contains("open") && was !== st.running) evRender();
+  } catch (e) {}
+}
+$("rtPlay").addEventListener("click", () => rtControl({ paused: $("rtPlay").textContent !== "▶" }));
+$("rtStop").addEventListener("click", () => retrack(null, true));
+$("rtSlider").addEventListener("input", () => { rtDrag = true; $("rtTime").textContent = `${mmssT(+$("rtSlider").value)} (jump)`; });
+$("rtSlider").addEventListener("change", () => { rtDrag = false; rtControl({ seek_s: +$("rtSlider").value }); });
+$("rtSpeed").addEventListener("change", () => rtControl({ speed: +$("rtSpeed").value }));
+replayPoll();
+setInterval(replayPoll, 1000);
 $("evToggle").addEventListener("click", () => { $("evPanel").classList.toggle("open"); evRefresh(); });
 $("evClose").addEventListener("click", () => $("evPanel").classList.remove("open"));
-$("evList").addEventListener("click", e => { const el = e.target.closest("[data-ev]"); if (el) rpStart(el.dataset.ev); });
+$("evGpsAll").addEventListener("click", e => TK.gpsAll(e.currentTarget, evRefresh));
+$("evList").addEventListener("click", e => {
+  if (e.target.closest("a[download]")) return;
+  if (e.target.closest("[data-delall]")) {
+    TK.delAll(evList.filter(m => !m.recording).length).then(ok => { if (ok) { if (rp) rpStop(); evRefresh(); } });
+    return;
+  }
+  const gp = e.target.closest("[data-gps]");
+  if (gp) { gpsUpload(gp.dataset.gps); return; }
+  const dl = e.target.closest("[data-del]");
+  if (dl) {
+    if (rp && dl.dataset.del === "/api/events/" + encodeURIComponent(rp.meta.id)) rpStop();
+    TK.del(dl.dataset.del, dl.dataset.what).then(ok => { if (ok) evRefresh(); });
+    return;
+  }
+  const rt = e.target.closest("[data-rt]");
+  if (rt) { retrack(rt.dataset.rt, false); return; }
+  if (e.target.closest("[data-rtstop]")) { retrack(null, true); return; }
+  const el = e.target.closest("[data-ev]"); if (el) rpStart(el.dataset.ev);
+});
 $("rpPlay").addEventListener("click", () => rpPlay(!rp.playing));
 $("rpStop").addEventListener("click", rpStop);
 $("rpSlider").addEventListener("input", e => { if (!rp) return; rp.t = rp.meta.start + +e.target.value; rpShow(); });
@@ -804,18 +985,19 @@ setInterval(tick, 1000);
 // Simulated truth drones in 3D: white points at their real height, with a line to the ground.
 const truthDs = new C.CustomDataSource("truth");
 viewer.dataSources.add(truthDs);
-function drawTruth3d(list) {
+function truthColor(d) { return TK.gpsColor(d); }
+function drawTruth3d(list, force = false) {
+  if (rp && !force) return;
   truthDs.entities.removeAll();
-  if (rp) return;
   for (const d of list) {
     const h = disp(d.hae);
-    truthDs.entities.add({ name:d.name, description:`simulated truth (not sent as CoT)<br>${Math.round(d.agl)} m above ground · ${d.speed_mps.toFixed(0)} m/s`,
+    truthDs.entities.add({ name:d.name, description:`${d.gps ? "GPS truth (the drone's own GPS log)" : "simulated truth (not sent as CoT)"}<br>${Math.round(d.agl)} m above ground · ${d.speed_mps.toFixed(0)} m/s`,
       position:C.Cartesian3.fromDegrees(d.lon, d.lat, h),
-      point:{ pixelSize:10, color:C.Color.WHITE, outlineColor:C.Color.fromCssColorString("#0f172a"), outlineWidth:2,
+      point:{ pixelSize:10, color:C.Color.fromCssColorString(truthColor(d)), outlineColor:C.Color.fromCssColorString("#0f172a"), outlineWidth:2,
         disableDepthTestDistance:Number.POSITIVE_INFINITY },
       label:labelStyle(`${d.uid} · ${Math.round(d.agl)} m`, 15000) });
     truthDs.entities.add({ polyline:{ positions:C.Cartesian3.fromDegreesArrayHeights([d.lon, d.lat, ground(d.lat, d.lon), d.lon, d.lat, h]),
-      width:1, material:C.Color.WHITE.withAlpha(0.5) } });
+      width:1, material:C.Color.fromCssColorString(truthColor(d)).withAlpha(0.6) } });
   }
 }
 
@@ -853,7 +1035,7 @@ function drawKills3d(kills) {
         + " Tracks and camera cues go out on the live outputs; truth drones do not."
         + (st.last ? " · last run: " + st.last + (st.exit ? " (exit " + st.exit + ")" : "") : "");
     }
-    drawTruth3d(running ? (st.truth || []) : []);
+    drawTruth3d((running ? (st.truth || []) : []).concat(window.replayTruth || []));
     drawKills3d(st.kills || []);
   }
   async function poll() {
@@ -888,6 +1070,78 @@ function drawKills3d(kills) {
   });
   poll();
   setInterval(poll, 1000);
+})();
+
+// ---- Record: same as the map page (every real array's raw data under a name,
+// plus one named event, until Stop).
+(function () {
+  const btn = document.getElementById("recBtn");
+  if (!btn) return;
+  let on = false;
+  const mmss = s => `${String(Math.floor(s / 60)).padStart(2, "0")}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
+  function show(st) {
+    on = !!st.recording;
+    window.recOn = on;
+    btn.disabled = false;
+    btn.classList.toggle("on", on);
+    btn.textContent = on ? `■ Stop recording · ${st.label} · ${mmss(st.elapsed_s || 0)}` : "● Record";
+    btn.title = on ? `Recording every array's raw data as "${st.label}" (${st.frames} frames so far)`
+      : "Record every array's raw data under a name, for replay through the tracker" + (st.last ? " · last: " + st.last : "");
+  }
+  async function poll() {
+    try { show(await (await fetch("/api/record")).json()); } catch (e) { /* dashboard unreachable */ }
+  }
+  btn.addEventListener("click", async () => {
+    let body = null, url = "/api/record/stop";
+    if (!on) {
+      const def = "Flight " + new Date().toLocaleString([], { month:"short", day:"numeric", hour:"2-digit", minute:"2-digit", hour12:false });
+      const name = prompt("Name this recording:", def);
+      if (name === null) return;
+      body = JSON.stringify({ label: name });
+      url = "/api/record";
+    }
+    btn.disabled = true;
+    try {
+      const r = await fetch(url, { method:"POST", headers:{ "Content-Type":"application/json" }, body });
+      if (!r.ok && r.status !== 409) throw new Error((await r.json().catch(() => ({}))).error || "HTTP " + r.status);
+      show(await r.json());
+    } catch (e) { btn.disabled = false; alert("Record: " + e.message); }
+  });
+  TK.buttons(btn);
+  poll();
+  setInterval(poll, 1000);
+})();
+
+// ---- map clock: date and time to the millisecond. Live time; during event
+// playback the event's time; during a re-track the time the flight was flown.
+const rtClock = { base:0, at:0, speed:1, paused:false };
+function clockNow() {
+  if (rp) return { t: rp.t, mode: "REPLAY" };
+  const st = replayState;
+  if (st && st.running && rtClock.base) {
+    const el = rtClock.paused ? 0 : (performance.now() - rtClock.at) / 1000 * rtClock.speed;
+    return { t: rtClock.base + el, mode: "RE-TRACK" };
+  }
+  return { t: Date.now() / 1000, mode: window.recOn ? "REC" : "LIVE" };
+}
+function clockPlace() {
+  const b = document.getElementById("bar").getBoundingClientRect();
+  document.getElementById("mapClock").style.top = Math.round(b.bottom + 10) + "px";
+}
+new ResizeObserver(clockPlace).observe(document.getElementById("bar"));
+window.addEventListener("resize", clockPlace);
+clockPlace();
+(function clockLoop() {
+  const { t, mode } = clockNow(), d = new Date(t * 1000);
+  const p = (n, w = 2) => String(n).padStart(w, "0");
+  const tz = (d.toLocaleTimeString([], { timeZoneName:"short" }).split(" ").pop()) || "";
+  const date = d.toLocaleDateString([], { weekday:"short", day:"2-digit", month:"short", year:"numeric" });
+  const time = `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}<small>.${p(d.getMilliseconds(), 3)}</small>`;
+  const md = document.getElementById("clkMode");
+  if (md.textContent !== mode) { md.textContent = mode; md.className = "cm " + mode; }
+  document.getElementById("clkDate").textContent = `${date} ${tz}`;
+  document.getElementById("clkTime").innerHTML = time;
+  requestAnimationFrame(clockLoop);
 })();
 </script>
 </body>

@@ -17,4 +17,5 @@ dashboard/settings.local.json
 dashboard/poi.json
 dashboard/outputs.json
 dashboard/lobs_sent.json
+dashboard/arm.json
 __pycache__/

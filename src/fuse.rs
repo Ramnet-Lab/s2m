@@ -119,6 +119,25 @@ struct Trk {
     last_multi: DateTime<Utc>,
     last_out: Option<DateTime<Utc>>,
     published: bool,
+    /// Motion estimate (ENU position and velocity): the fused filter while
+    /// fused; while single, a filter fed with the bearing placed at the
+    /// carried altitude (or the band). Survives revert, so a track keeps its
+    /// course and speed when it drops to one array.
+    est: Option<Kf>,
+    /// Single tracks: how `est` was last placed ("altitude" or "band") and
+    /// the heights above ground (lo, hi) used.
+    est_src: Option<(&'static str, [f64; 2])>,
+    /// Height above ground from the last fix: (metres, 1-sigma, local time).
+    alt: Option<(f64, f64, DateTime<Utc>)>,
+}
+
+/// A track that went out of view, kept `rejoin_s` so a new detection where
+/// it should be by now (any array) continues it under the same uid.
+struct Memory {
+    uid: String,
+    est: Kf,
+    alt: Option<(f64, f64, DateTime<Utc>)>,
+    gone: DateTime<Utc>,
 }
 
 struct Pair {
@@ -155,6 +174,7 @@ pub struct Fuser {
     tracks: BTreeMap<u64, Trk>,
     next_id: u64,
     pairs: BTreeMap<(Key, Key), Pair>,
+    memory: Vec<Memory>,
 }
 
 fn secs(a: DateTime<Utc>, b: DateTime<Utc>) -> f64 {
@@ -177,6 +197,7 @@ impl Fuser {
             tracks: BTreeMap::new(),
             next_id: 0,
             pairs: BTreeMap::new(),
+            memory: Vec::new(),
         }
     }
 
@@ -224,6 +245,7 @@ impl Fuser {
                 trk.heard.insert(key.0.clone(), now);
                 trk.last_bearing = Some(c.b.clone());
             }
+            self.motion(tid, &key, now);
             self.emit(tid, now, force, &mut out);
         }
         out
@@ -252,15 +274,19 @@ impl Fuser {
             let idle = secs(now, trk.last_update) > self.cfg.coast_s;
             if trk.kf.is_none() {
                 if idle && trk.members.is_empty() {
+                    self.remember(tid);
                     self.delete_track(tid, &mut out);
                 }
             } else if idle {
+                self.remember(tid);
                 self.delete_track(tid, &mut out);
             } else if secs(now, trk.last_multi) > self.cfg.coast_s {
                 self.revert(tid, now, &mut out);
             }
         }
         self.merge_duplicates(now, &mut out);
+        let keep = self.cfg.rejoin_s;
+        self.memory.retain(|m| secs(now, m.gone) <= keep);
         let window = self.cfg.window_s;
         self.pairs.retain(|_, p| secs(now, p.last) <= window);
         out
@@ -543,12 +569,195 @@ impl Fuser {
         if c.track.is_some() || secs(now, c.free_since) < self.cfg.hold_s {
             return false;
         }
-        let uid = self.fresh_uid(uid(&key.0, &key.1));
+        // The array reporting a drone it already has a track for a second time.
+        if self.duplicate_on_node(key) || self.explained_elsewhere(key, now) {
+            return false;
+        }
+        // Hand-off: a single track nobody hears any more, on any array, whose
+        // predicted position this bearing passes through.
+        if let Some(tid) = self.handoff(key) {
+            let trk = self.tracks.get_mut(&tid).expect("track exists");
+            trk.members.insert(key.0.clone(), key.clone());
+            trk.last_update = now;
+            self.cands.get_mut(key).expect("candidate exists").track = Some(tid);
+            return true;
+        }
+        let mem = self.recall(key);
+        let base = mem.as_ref().map(|m| m.uid.clone()).unwrap_or_else(|| uid(&key.0, &key.1));
+        let uid = self.fresh_uid(base);
         let tid = self.new_track(uid, now);
         let trk = self.tracks.get_mut(&tid).expect("track exists");
         trk.members.insert(key.0.clone(), key.clone());
+        if let Some(m) = mem {
+            trk.est = Some(m.est);
+            trk.alt = m.alt;
+        }
         self.cands.get_mut(key).expect("candidate exists").track = Some(tid);
         true
+    }
+
+    /// A lost track's motion, kept for `rejoin_s` (see Memory).
+    fn remember(&mut self, tid: u64) {
+        let trk = &self.tracks[&tid];
+        if let (true, Some(est)) = (trk.published, trk.est.clone()) {
+            self.memory.push(Memory { uid: trk.uid.clone(), est, alt: trk.alt, gone: trk.last_update });
+        }
+    }
+
+    /// Chi-square distance between a bearing and where a motion estimate puts
+    /// the target at the bearing's time, its uncertainty grown since.
+    fn predicted_gap(&self, est: &Kf, c: &Cand) -> (f64, Kf) {
+        let mut kf = est.clone();
+        predict(&mut kf, c.b.time);
+        let d = sub([kf.x[0], kf.x[1], kf.x[2]], c.s);
+        let r = norm(d).max(1.0);
+        let az = d[0].atan2(d[1]);
+        let el = d[2].atan2(d[0].hypot(d[1]));
+        let sigma = ((kf.p[0][0] + kf.p[1][1] + kf.p[2][2]) / 3.0).max(0.0).sqrt();
+        let ang = (sigma / r).atan();
+        let az_var = self.noise.azimuth_sigma.at(c.b.el_deg).to_radians().powi(2) + (ang / el.cos().max(0.1)).powi(2);
+        let el_var = self.noise.elevation_sigma.at(c.b.el_deg).to_radians().powi(2) + ang.powi(2);
+        let d2 = wrap_pi(c.b.az_deg.to_radians() - az).powi(2) / az_var + (c.b.el_deg.to_radians() - el).powi(2) / el_var;
+        (d2, kf)
+    }
+
+    fn duplicate_on_node(&self, key: &Key) -> bool {
+        let c = &self.cands[key];
+        self.tracks.values().any(|t| {
+            t.members.get(&key.0).filter(|m| *m != key).and_then(|m| self.cands.get(m)).is_some_and(|o| {
+                let r = t.est.as_ref().map(|kf| norm(sub([kf.x[0], kf.x[1], kf.x[2]], o.s))).unwrap_or(self.assumed_m);
+                self.bearing_gap(&o.b, &c.b, r) <= CHI2[1]
+            })
+        })
+    }
+
+    /// A live track with no candidate from this node whose predicted position
+    /// this bearing passes through: the same target, not a new one (another
+    /// array's view, or this array dropping out of a fix it was part of). It
+    /// stays free and can pair back into a fix.
+    fn explained_elsewhere(&self, key: &Key, now: DateTime<Utc>) -> bool {
+        let c = &self.cands[key];
+        self.tracks.values().any(|t| {
+            secs(now, t.last_update) <= self.cfg.coast_s
+                && !t.members.get(&key.0).is_some_and(|m| self.cands.contains_key(m))
+                && !t.members.is_empty()
+                && t.est.as_ref().is_some_and(|e| self.predicted_gap(e, c).0 <= CHI2[1])
+        })
+    }
+
+    fn handoff(&self, key: &Key) -> Option<u64> {
+        let c = &self.cands[key];
+        self.tracks
+            .iter()
+            .filter(|(_, t)| t.kf.is_none() && t.members.is_empty() && t.published)
+            .filter_map(|(&tid, t)| Some((self.predicted_gap(t.est.as_ref()?, c).0, tid)))
+            .filter(|(d2, _)| *d2 <= CHI2[1])
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, tid)| tid)
+    }
+
+    fn recall(&mut self, key: &Key) -> Option<Memory> {
+        let c = &self.cands[key];
+        let best = self
+            .memory
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| !self.tracks.values().any(|t| t.uid == m.uid))
+            .map(|(i, m)| (self.predicted_gap(&m.est, c).0, i))
+            .filter(|(d2, _)| *d2 <= CHI2[1])
+            .min_by(|a, b| a.0.total_cmp(&b.0))?;
+        let mut m = self.memory.swap_remove(best.1);
+        m.est = self.predicted_gap(&m.est, c).1;
+        self.memory.retain(|o| o.uid != m.uid);
+        Some(m)
+    }
+
+    /// Heights above ground a single-array target is taken to be between:
+    /// the last fix's altitude while recent (widening with time), else the band.
+    fn alt_window(&self, trk: &Trk, now: DateTime<Utc>) -> Option<(&'static str, f64, f64)> {
+        let band = self.vol.band_agl_m;
+        if let Some((agl, sig, t)) = trk.alt {
+            let age = secs(now, t).max(0.0);
+            let s = sig + self.cfg.alt_drift_mps * age;
+            let (lo, hi) = ((agl - 2.0 * s).max(1.0), agl + 2.0 * s);
+            let narrower = band.is_none_or(|[blo, bhi]| hi - lo < bhi - blo);
+            if age <= self.cfg.alt_carry_s && narrower {
+                return Some(("altitude", lo, hi));
+            }
+        }
+        band.map(|[lo, hi]| ("band", lo, hi))
+    }
+
+    /// Keep the track's motion estimate up to date: the fused filter while
+    /// fused (and its altitude, to carry); while single, the bearing placed
+    /// in the altitude window, as a 3D point with a long error along the
+    /// bearing and a short one across it.
+    fn motion(&mut self, tid: u64, key: &Key, now: DateTime<Utc>) {
+        let Some(origin) = self.origin else { return };
+        let trk = &self.tracks[&tid];
+        if let Some(kf) = trk.kf.clone() {
+            let (lat, lon, hae) = geo::from_enu(origin, [kf.x[0], kf.x[1], kf.x[2]]);
+            let g = self.ground.terrain_at(lat, lon);
+            let trk = self.tracks.get_mut(&tid).expect("track exists");
+            if let Some(g) = g {
+                trk.alt = Some((hae - g, kf.p[2][2].max(0.0).sqrt().max(5.0), now));
+            }
+            trk.est = Some(kf);
+            trk.est_src = None;
+            return;
+        }
+        let Some(c) = self.cands.get(key) else { return };
+        let b = c.b.clone();
+        let Some((src, lo, hi)) = self.alt_window(trk, now) else { return };
+        let Some((r0, rm, r1)) =
+            crate::terrain::band(&self.ground, b.sensor, b.az_deg, b.el_deg, self.vol.min_range_m, self.vol.max_range_m, lo, hi)
+        else {
+            return;
+        };
+        let z = geo::enu(origin, geo::project(b.sensor.0, b.sensor.1, b.sensor.2, b.az_deg, b.el_deg, rm));
+        let d = sub(z, c.s);
+        let n = norm(d).max(1.0);
+        let u = [d[0] / n, d[1] / n, d[2] / n];
+        let el = b.el_deg.to_radians();
+        let az_s = self.noise.azimuth_sigma.at(b.el_deg).to_radians();
+        let el_s = self.noise.elevation_sigma.at(b.el_deg).to_radians();
+        let along = ((r1 - r0) / 4.0).hypot(rm * el_s / el.tan().abs().max(0.05)).max(5.0);
+        let across = (rm * az_s).max(2.0);
+        let mut r = [[0.0; 3]; 3];
+        for i in 0..3 {
+            for j in 0..3 {
+                let uu = u[i] * u[j];
+                r[i][j] = along * along * uu + across * across * (if i == j { 1.0 } else { 0.0 } - uu);
+            }
+        }
+        let vmax = self.cfg.max_speed_mps;
+        let rejoin = self.cfg.rejoin_s;
+        let trk = self.tracks.get_mut(&tid).expect("track exists");
+        match &mut trk.est {
+            Some(kf) if secs(b.time, kf.t) < rejoin => {
+                predict(kf, b.time);
+                pos_update(kf, z, r);
+            }
+            _ => {
+                let mut p = [[0.0; 6]; 6];
+                for i in 0..3 {
+                    for j in 0..3 {
+                        p[i][j] = r[i][j];
+                    }
+                    p[i + 3][i + 3] = (vmax / 3.0).powi(2);
+                }
+                trk.est = Some(Kf { t: b.time, x: [z[0], z[1], z[2], 0.0, 0.0, 0.0], p });
+            }
+        }
+        if let Some(kf) = &mut trk.est {
+            let v = norm([kf.x[3], kf.x[4], kf.x[5]]);
+            if v > vmax {
+                for i in 3..6 {
+                    kf.x[i] *= vmax / v;
+                }
+            }
+        }
+        trk.est_src = Some((src, [lo, hi]));
     }
 
     /// Fused track only one node still hears: back to a single-node track on
@@ -653,8 +862,35 @@ impl Fuser {
                     speed_mps: Some(ve.hypot(vn)),
                     range_source: "triangulated",
                     range_max_m: None,
+                    band_agl_m: None,
                     confidence: members.iter().map(|c| c.b.confidence).fold(0.0, f64::max),
                     sources: members.iter().map(|c| self.source(c, norm(sub(p, c.s)))).collect(),
+                }
+            }
+            None if trk.est.is_some() && trk.est_src.is_some() => {
+                let kf = trk.est.as_ref().expect("est");
+                let (src, agl) = trk.est_src.expect("est_src");
+                let p = [kf.x[0], kf.x[1], kf.x[2]];
+                let (lat, lon, hae) = geo::from_enu(origin, p);
+                let (a, b, d) = (kf.p[0][0], kf.p[0][1], kf.p[1][1]);
+                let major = (a + d) / 2.0 + (((a - d) / 2.0).powi(2) + b * b).sqrt();
+                let (ve, vn) = (kf.x[3], kf.x[4]);
+                Track {
+                    uid: trk.uid.clone(),
+                    kind: "single",
+                    time: first.b.time,
+                    lat,
+                    lon,
+                    hae,
+                    ce_m: major.max(0.0).sqrt(),
+                    le_m: kf.p[2][2].max(0.0).sqrt(),
+                    course_deg: Some(ve.atan2(vn).to_degrees().rem_euclid(360.0)),
+                    speed_mps: Some(ve.hypot(vn)),
+                    range_source: src,
+                    range_max_m: None,
+                    band_agl_m: (src == "altitude").then_some(agl),
+                    confidence: first.b.confidence,
+                    sources: vec![self.source(first, norm(sub(p, first.s)))],
                 }
             }
             None => {
@@ -724,6 +960,7 @@ impl Fuser {
                     speed_mps: None,
                     range_source,
                     range_max_m,
+                    band_agl_m: None,
                     confidence: b.confidence,
                     sources: vec![self.source(first, range)],
                 }
@@ -764,6 +1001,9 @@ impl Fuser {
             last_multi: now,
             last_out: None,
             published: false,
+            est: None,
+            est_src: None,
+            alt: None,
         };
         self.tracks.insert(self.next_id, trk);
         self.next_id
@@ -1013,6 +1253,35 @@ fn predict(kf: &mut Kf, t: DateTime<Utc>) {
     }
     kf.p = p;
     kf.t = t;
+}
+
+/// Kalman update with a 3D position measurement `z`, covariance `r`.
+fn pos_update(kf: &mut Kf, z: V3, r: M3) {
+    let p = kf.p;
+    let mut s = r;
+    for i in 0..3 {
+        for j in 0..3 {
+            s[i][j] += p[i][j];
+        }
+    }
+    let Some(si) = inv3(s) else { return };
+    let mut k = [[0.0; 3]; 6];
+    for i in 0..6 {
+        for j in 0..3 {
+            k[i][j] = (0..3).map(|m| p[i][m] * si[m][j]).sum();
+        }
+    }
+    let y = sub(z, [kf.x[0], kf.x[1], kf.x[2]]);
+    for i in 0..6 {
+        kf.x[i] += (0..3).map(|j| k[i][j] * y[j]).sum::<f64>();
+    }
+    let mut np = p;
+    for i in 0..6 {
+        for j in 0..6 {
+            np[i][j] -= (0..3).map(|m| k[i][m] * p[m][j]).sum::<f64>();
+        }
+    }
+    kf.p = np;
 }
 
 /// A bearing checked against a track's prediction, ready to apply.

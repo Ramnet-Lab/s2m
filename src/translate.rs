@@ -49,6 +49,11 @@ pub struct Track {
     /// probability reaches `[range] max_p`; the search box ends here.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub range_max_m: Option<f64>,
+    /// Single tracks placed by a carried altitude: the heights above ground
+    /// (lowest, highest) the target is taken to be between; narrows the
+    /// cue's altitude band.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub band_agl_m: Option<[f64; 2]>,
     pub confidence: f64,
     /// The bearings behind this track, one per node.
     pub sources: Vec<Source>,
@@ -93,6 +98,8 @@ pub struct Translator {
     cue: CueCfg,
     noise: BearingCfg,
     interval_s: f64,
+    mast_m: Option<f64>,
+    masts: HashMap<String, f64>,
 }
 
 pub fn uid(node: &str, candidate: &str) -> String {
@@ -110,6 +117,8 @@ impl Translator {
             cue: cfg.cue.clone(),
             noise: cfg.bearing.clone(),
             interval_s: cfg.fuse.interval_s,
+            mast_m: cfg.sensors.mast_m,
+            masts: cfg.sensors.masts.clone(),
         }
     }
 
@@ -159,7 +168,19 @@ impl Translator {
         if let Some(p) = self.reg.position(node) {
             return Some(SensorPose { lat: p.lat, lon: p.lon, hae: p.hae });
         }
-        self.poses.get(&(node.to_string(), detector.to_string())).cloned()
+        let mut p = self.poses.get(&(node.to_string(), detector.to_string())).cloned()?;
+        // Heights from the terrain plus the mount height, not the GPS altitude.
+        // The simulator's arrays report their exact positions.
+        if !node.starts_with("SIM-")
+            && let Some(mast) = {
+                let n = node.strip_prefix(crate::dash::replay::PREFIX).unwrap_or(node);
+                self.masts.get(n).or_else(|| self.masts.get(n.trim_end_matches("-sensor"))).copied().or(self.mast_m)
+            }
+            && let Some(g) = self.ground.terrain_at(p.lat, p.lon)
+        {
+            p.hae = g + mast;
+        }
+        Some(p)
     }
 
     /// Log a node's height above ground (its GPS height minus the terrain

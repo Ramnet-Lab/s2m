@@ -171,7 +171,32 @@ This copy of the dashboard lives inside the S2M project. The **S2M** tab manages
 
 On the Map tab, **◷ Events** opens the list (an event still recording shows REC). Click one to replay it: play/pause, a time scrubber that shows time before, during or after the detection, speed ½× to 4×, and **■ Live** to go back to the live feed. While replaying, the map's detections and CoT units come from the recording; device status stays live.
 
-Settings (environment): `EVENTS_DIR`, `EVENTS_KEEP` (500), `EVENT_PRE_S` (15), `EVENT_POST_S` (15). API: `GET /api/events` (list), `GET /api/events/{id}` (frames).
+**🗑 Delete all**, on the *Detection events* heading in the list, deletes every detection event (one still recording is kept). Flight recordings (raw array data) are not touched.
+
+Settings (environment): `EVENTS_DIR`, `EVENTS_KEEP` (500), `EVENT_PRE_S` (15), `EVENT_POST_S` (15). API: `GET /api/events` (list), `GET /api/events/{id}` (frames), `DELETE /api/events` (all).
+
+## ARM / DISARM (Map tab and 3D)
+
+s2m's master switch, in the order of a test after **● Record**: **ARM**, ✈ Take-off, ⛳ Land, **DISARM**, ✎ Event. The lit button is the state: **● ARMED** (red) or **■ DISARMED** (amber, and the map gets an amber frame); the other one switches it, after a confirm.
+
+- **Disarmed**: the arrays' websockets close and nothing is sent out: no CoT to FAAD, TAK or a camera, no MEDUSA or REST. So nothing new is detected, logged or recorded, and the detection events stay clean. A running **● Record** is stopped and saved, and a new one is refused. The S2M tab shows the arrays as *disarmed* and the outputs as *muted: DISARMED*.
+- Still running: **CoT in** (the SA multicast and FAAD's unicast ports), so the T-30 checks of the arrays and the inbound traffic run disarmed (see `sop.html`); the map, device pings and array status polling; **▶ Sim** and **▶ Re-track** (map only, nothing sent); and outputs to this machine itself (the sim camera).
+- **Armed** (the default): all of it back as it was.
+
+The state is kept in `arm.json`, so a restart or reboot comes back the way it was left. API: `GET /api/arm`, `POST /api/arm {"armed": true|false}`.
+
+## Flight recordings and GPS truth
+
+**● Record** keeps every websocket frame from every real array (`replay-<stamp>.jsonl` in `replay_dir`), with its name and marks (`.meta.json`). **▶ Re-track** feeds one back through the current tracker (map only).
+
+GPS truth (where the drone really was) is uploaded as files: a CSV (a TAK track export, or any CSV with time, latitude, longitude and altitude columns; one drone per callsign) or a GUTMA flight log (`.json`, e.g. the eBee's from eMotion). Each file is one *source*, cut to the recording's or event's time window and kept in its `.truth.json`; a re-upload of the same file name replaces it. A re-track draws a dot per source and callsign, each source in its own colour.
+
+- **⇪ GPS** on a recording or event: that one only.
+- **⇪ GPS to all** (◷ Events panel header): for GPS that arrives after all the tests, one file per source for the whole day. Pick several files at once; each is cut onto every flight recording (60 s either side) and detection event (30 s) in its time span, and the summary lists what went where. Not an event still recording, nor a re-tracked flight's event (re-track it again to see the GPS). API: `POST /api/truth?file=<name>` with the file as the body.
+
+## Storage
+
+Flight recordings and detection events are kept on the 2 TB SSD: `s2m.toml` `[dashboard]` sets `replay_dir = "/mnt/ssd/s2m/recordings"` and `events_dir = "/mnt/ssd/s2m/events"` (defaults `logs/live` and `dashboard/events`). The SSD (exFAT, label `2TB  SSD`) is mounted at `/mnt/ssd` by `/etc/fstab` (`nofail`, owned by the s2m user), and `s2m.service` waits for it (`/etc/systemd/system/s2m.service.d/storage.conf`). The empty mount point is immutable (`chattr +i`), so with the drive missing nothing can be written to the SD card in its place: the SOP's **Storage** chip turns red instead. `GET /api/storage`: each folder, its drive and free space.
 
 ## 3D search view (`/3d`)
 
@@ -187,4 +212,4 @@ The **Outputs** list on the S2M tab decides where CoT goes; it is stored in `out
 - **Transport**: UDP unicast, UDP multicast (with TTL), UDP broadcast, or TCP (the dashboard connects as a client and reconnects every 5 s while the peer is down).
 - **Host** and **port**.
 
-s2m's own `[cot]` points at the dashboard's local relay (`127.0.0.1:6971`, `S2M_COT_RELAY_PORT`), and the dashboard forwards it to the *All detections* outputs. Each output has its own queue and thread, so an unreachable destination does not delay the others; its row shows messages sent, drops and the last error. On first run the list is seeded from `camera.cot` in `settings.local.json` and s2m's old multicast (239.2.3.1:6969). The sim camera listens on `127.0.0.1:18999`.
+s2m's own `[cot]` points at the dashboard's local relay (`127.0.0.1:6971`, `S2M_COT_RELAY_PORT`), and the dashboard forwards it to the *All detections* outputs. Each output has its own queue and thread, so an unreachable destination does not delay the others; its row shows messages sent, drops and the last error. On first run the list is seeded from `camera.cot` in `settings.local.json` and s2m's old multicast (239.2.3.1:6969). The sim camera listens on `127.0.0.1:18999`. It (`camera.sim` true) is only on the maps, and only gets cues, while a simulation runs; a real camera always is.

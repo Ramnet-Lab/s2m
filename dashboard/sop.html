@@ -1,0 +1,233 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Test Capture SOP</title>
+<style>
+  :root { --bg:#0f1419; --card:#1a2129; --line:#2a3440; --text:#e6edf3; --muted:#8b98a5; --accent:#2563eb;
+          --green:#22c55e; --yellow:#eab308; --red:#ef4444; --amber:#f59e0b; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:15px/1.5 -apple-system, system-ui, "Segoe UI", sans-serif; }
+  .wrap { max-width:920px; margin:0 auto; padding:16px 16px 80px; }
+  header { display:flex; align-items:center; gap:12px; flex-wrap:wrap; margin-bottom:6px; }
+  h1 { font-size:22px; margin:0; flex:1; }
+  h2 { font-size:17px; margin:28px 0 8px; padding-top:10px; border-top:1px solid var(--line); }
+  h2 .ph { display:inline-block; background:var(--accent); color:#fff; font-size:12px; padding:2px 8px; border-radius:4px; margin-right:8px; vertical-align:2px; }
+  h2 .st { font-size:12px; font-weight:700; letter-spacing:.05em; border-radius:4px; padding:2px 8px; margin-left:8px; vertical-align:2px; }
+  h2 .st.dis { color:#111; background:var(--amber); } h2 .st.arm { color:#fff; background:#dc2626; }
+  a { color:#93c5fd; }
+  .ver { color:var(--muted); font-size:13px; }
+  .btn { font:inherit; font-size:13px; color:var(--text); background:var(--card); border:1px solid var(--line); border-radius:6px; padding:6px 12px; cursor:pointer; text-decoration:none; }
+  .live { display:flex; gap:8px; flex-wrap:wrap; margin:12px 0; }
+  .chip { background:var(--card); border:1px solid var(--line); border-radius:999px; padding:4px 12px; font-size:13px; }
+  .chip.ok { border-color:var(--green); } .chip.warn { border-color:var(--yellow); } .chip.bad { border-color:var(--red); }
+  .chip.dis { border-color:var(--amber); }
+  .chip b { font-weight:600; }
+  ol.steps { list-style:none; padding:0; margin:0; counter-reset:s; }
+  ol.steps > li { counter-increment:s; background:var(--card); border:1px solid var(--line); border-radius:8px; padding:9px 12px 9px 44px;
+                  margin:6px 0; position:relative; }
+  ol.steps > li > input { position:absolute; left:14px; top:12px; width:18px; height:18px; accent-color:var(--green); }
+  ol.steps > li.done { opacity:.55; } ol.steps > li.done .what { text-decoration:line-through; }
+  .what { font-weight:600; } .how { color:var(--muted); font-size:13.5px; margin-top:2px; }
+  .who { float:right; font-size:11px; font-weight:700; letter-spacing:.05em; color:#cbd5e1; background:#334155; border-radius:4px; padding:1px 6px; margin-left:8px; }
+  kbd { background:#0b1016; border:1px solid var(--line); border-radius:4px; padding:0 5px; font:12.5px ui-monospace, monospace; white-space:nowrap; }
+  code { font:13px ui-monospace, monospace; background:#0b1016; padding:1px 5px; border-radius:4px; overflow-wrap:anywhere; }
+  .note { border-left:4px solid var(--amber); background:rgba(245,158,11,.08); padding:8px 12px; border-radius:4px; margin:10px 0; font-size:14px; }
+  .tbd { border-left-color:#a78bfa; background:rgba(167,139,250,.08); }
+  .tbd::before { content:"TO CONFIRM · "; font-weight:700; font-size:12px; color:#c4b5fd; }
+  table { width:100%; border-collapse:collapse; font-size:14px; margin:8px 0; }
+  th, td { text-align:left; border-bottom:1px solid var(--line); padding:6px 8px; vertical-align:top; }
+  th { color:var(--muted); font-weight:600; font-size:12.5px; }
+  .tablewrap { overflow-x:auto; }
+  @media print { body { background:#fff; color:#000; } .chip, .btn, .live { display:none; } ol.steps > li { border-color:#999; background:#fff; } .how { color:#333; } }
+</style>
+</head>
+<body>
+<div class="wrap">
+<header>
+  <h1>Test data capture: SOP</h1>
+  <a class="btn" href="/">← 2D map</a><a class="btn" href="/3d">3D view</a>
+  <button class="btn" id="reset" title="Untick every box for the next test">↺ New test</button>
+  <button class="btn" onclick="print()">🖨 Print</button>
+</header>
+<div class="ver">Draft v0.4 · 1 Dec 2026 · being defined with the test team. Ticks are kept in this browser only.</div>
+
+<div class="live" id="live"><span class="chip">Checking s2m…</span></div>
+
+<h2>Roles</h2>
+<div class="tablewrap"><table>
+  <tr><th>Role</th><th>Does</th></tr>
+  <tr><td><b>TD</b> Test director</td><td>Owns the test card, calls each test point, decides go/no-go.</td></tr>
+  <tr><td><b>OP</b> s2m operator</td><td>Runs this dashboard: ARM / DISARM, Record, Take-off / Land / Event marks, watches tracks.</td></tr>
+  <tr><td><b>PIC</b> Pilot</td><td>Flies the profile, calls "airborne" and "landed", reads the UAS GPS position off the GCS when asked.</td></tr>
+  <tr><td><b>FAAD</b> FAAD operator</td><td>Confirms FAAD receives s2m tracks and sends its own tracks back.</td></tr>
+  <tr><td><b>DATA</b> Data custodian</td><td>Gets the truth logs from the RED air team, uploads the GPS, archives and runs the comparison.</td></tr>
+</table></div>
+<div class="note tbd">Who fills each role at your site, and can one person hold several (e.g. OP + DATA)?</div>
+
+<h2>Two kinds of recording: don't mix them up</h2>
+<div class="tablewrap"><table>
+  <tr><th></th><th>Flight recording (<kbd>● Record</kbd>)</th><th>Detection events</th></tr>
+  <tr><td>What</td><td><b>Raw data</b>: every websocket frame from every real array, exactly as received</td><td>What the <b>map</b> showed, twice a second: s2m tracks and cues, FAAD and TAK tracks, camera, marks</td></tr>
+  <tr><td>Made</td><td>Only when you press ● Record, until ■ Stop</td><td>Automatically for every detection while <b>armed</b> (15 s before to 15 s after), plus one named event for each ● Record and each re-track</td></tr>
+  <tr><td>Used for</td><td>Re-tracking through a newer tracker, and the truth comparison. <b>This is the test data.</b></td><td>Quick playback of what operators saw</td></tr>
+  <tr><td>Where</td><td>◷ Events → <b>Flight recordings</b></td><td>◷ Events → <b>Detection events</b></td></tr>
+</table></div>
+<div class="note">Both are kept on the <b>2 TB SSD</b> (<code>/mnt/ssd/s2m</code>). The <b>Storage</b> chip above turns red if the drive isn't mounted: nothing could be saved, so fix that before testing.</div>
+
+<h2>ARMED and DISARMED</h2>
+<div class="tablewrap"><table>
+  <tr><th></th><th><b style="color:#f59e0b">■ DISARMED</b> (T-30 checks)</th><th><b style="color:#ef4444">● ARMED</b> (from T-10)</th></tr>
+  <tr><td>Arrays</td><td>Pinged and polled (status, GPS), but their <b>websockets are closed</b>: nothing is detected, so no detection events</td><td>Websockets open: detections, tracks, detection events</td></tr>
+  <tr><td>CoT in</td><td><b>Open</b>: TAK SA multicast and FAAD's unicast tracks still arrive and show on the map</td><td>Open</td></tr>
+  <tr><td>CoT out</td><td>Muted: nothing to TAK, FAAD, MEDUSA or REST</td><td>s2m tracks to TAK, FAAD, MEDUSA, REST</td></tr>
+  <tr><td>● Record</td><td>Refused</td><td>Works</td></tr>
+  <tr><td>Sim, re-track</td><td>Work (map only)</td><td>Work (map only)</td></tr>
+</table></div>
+<div class="note">The buttons are on the map toolbar and the 3D bar, in the order you use them: <kbd>● Record</kbd> <kbd>ARM</kbd> <kbd>✈ Take-off</kbd> <kbd>⛳ Land</kbd> <kbd>DISARM</kbd> <kbd>✎ Event</kbd>. The lit one is the state; disarmed also puts an amber frame round the map. The state survives a restart, so check it every time.</div>
+
+<h2><span class="ph">0</span>Before the test (T-30 min)<span class="st dis">■ DISARMED</span></h2>
+<ol class="steps" data-phase="pre">
+  <li><span class="who">OP</span><div class="what">Check s2m is <b style="color:#f59e0b">■ DISARMED</b></div><div class="how">These checks run disarmed: the arrays and the inbound CoT can be checked without filling the detection events. If it shows <b style="color:#ef4444">● ARMED</b>, press <kbd>DISARM</kbd> and confirm.</div></li>
+  <li><span class="who">TD</span><div class="what">Test card written</div><div class="how">Test ID, objective, aircraft type and serial, planned profile (height AGL, speed, pattern, ranges), arrays expected to see it, truth sources expected (who in the RED air team sends which GPS files).</div></li>
+  <li><span class="who">OP</span><div class="what">Every array steady</div><div class="how">Status tab: sensors green (pinged even while disarmed). Fix anything red or yellow before flying. The <b>Arrays steady</b> chip counts them.</div></li>
+  <li><span class="who">OP</span><div class="what">Array positions locked</div><div class="how">Map → <kbd>↻ Refresh sensor GPS</kbd> if any array moved since the last test.</div></li>
+  <li><span class="who">OP</span><div class="what">Nothing simulated or replayed running</div><div class="how">No <kbd>▶ Sim</kbd>, no re-track bar. They are kept out of recordings, but they clutter the map and the event list.</div></li>
+  <li><span class="who">OP</span><div class="what">Clear old detection events: <kbd>Delete all</kbd></div><div class="how"><kbd>◷ Events</kbd> → <b>🗑 Delete all</b> on the <b>Detection events</b> sub-header. Archive anything you want to keep first. <b>Flight recordings are not affected.</b> Disarmed, the list stays empty until you ARM at T-10.</div></li>
+  <li><span class="who">OP</span><div class="what">Clock check</div><div class="how">Compare the map clock (to the millisecond) with GPS time on the GCS or a GPS-time app. Note any offset on the test card. Truth is matched to the recording by time.</div></li>
+  <li><span class="who">OP</span><div class="what">Inbound traffic arriving</div><div class="how">TAK SA (multicast) tracks on the map: the <b>TAK tracks in</b> chip counts them. FAAD sends its tracks as CoT, unicast UDP, to <code>10.2.60.220</code> on <b>any port</b>; they show on both maps as orange-edged ◆ <b>FAAD ·</b> tracks, and the <b>FAAD tracks in</b> chip counts them. FAAD's address is the host of the <b>FAAD</b> output (Outputs tab, now <code>10.2.60.240</code>). If FAAD's IP changes, change it there and nothing else: tracks to FAAD and the firewall both follow. FAAD won't see s2m's tracks until you ARM.</div></li>
+</ol>
+
+<h2><span class="ph">1</span>Arm and check the links (T-10 min)<span class="st arm">● ARMED</span></h2>
+<ol class="steps" data-phase="arm">
+  <li><span class="who">OP</span><div class="what">Press <kbd>ARM</kbd> and confirm "ARM s2m?"</div><div class="how">The button turns <b style="color:#ef4444">● ARMED</b> (solid red) and the amber frame goes. The arrays' websockets reconnect within a few seconds (the <b>Array websockets</b> chip), and s2m's tracks go out to TAK and FAAD again.</div></li>
+  <li><span class="who">OP</span><div class="what">Detection events coming in</div><div class="how">With the UAS powered up, the arrays see its link: s2m tracks and bearing lines on the map, and new rows in <kbd>◷ Events</kbd> → <b>Detection events</b> (the <b>Last detection</b> chip). Nothing after a minute or two? Check the Status tab and the array websockets before going on.</div></li>
+  <li><span class="who">FAAD</span><div class="what">FAAD has a two-way link</div><div class="how"><b>Out:</b> FAAD shows s2m's tracks (Outputs tab: FAAD no longer says <i>muted: DISARMED</i>). <b>In:</b> FAAD's own tracks still show as ◆ <b>FAAD ·</b> tracks (the <b>FAAD tracks in</b> chip). Both ways, or no go.</div></li>
+  <li><span class="who">PIC</span><div class="what">Note the UAS GPS coordinates, if able or needed</div><div class="how">The UAS isn't a TAK player, so it doesn't show on the map by itself. If you can, or the test needs it, read its GPS position off the GCS (lat, lon, altitude, time; e.g. at the launch point) and note it on the test card. Once ● Record runs, a <kbd>✎ Event</kbd> note keeps it with the recording.</div></li>
+</ol>
+
+<h2><span class="ph">2</span>Start the recording (T-5 min)</h2>
+<ol class="steps" data-phase="start">
+  <li><span class="who">OP</span><div class="what">Press <kbd>● Record</kbd> and name it</div><div class="how">Name: <code>YYYY-MM-DD Site T## Aircraft Profile</code>, e.g. <code>2026-12-01 AFRC T03 eBee orbit 60m</code>. The clock turns <b>REC</b> and the button counts up. Refused while disarmed: ARM first.</div></li>
+  <li><span class="who">OP</span><div class="what"><kbd>✎ Event</kbd>: conditions</div><div class="how">Note: wind, weather, aircraft and serial, pilot, battery, planned profile, and the UAS GPS coordinates if noted.</div></li>
+</ol>
+
+<h2><span class="ph">3</span>During the flight</h2>
+<ol class="steps" data-phase="flight">
+  <li><span class="who">OP</span><div class="what"><kbd>✈ Take-off</kbd> on the pilot's "airborne" call</div><div class="how">Press it on the call, then type the note: the time is taken when you press, not when you finish typing.</div></li>
+  <li><span class="who">OP</span><div class="what"><kbd>✎ Event</kbd> at every test point</div><div class="how">Leg start/end, height or speed change, turn, entering an array's coverage, camera slew/lock, FAAD hand-off, and anything odd (track lost, false track, wrong position).</div></li>
+  <li><span class="who">OP</span><div class="what"><kbd>⛳ Land</kbd> on "landed"</div><div class="how">Touchdown or recovery.</div></li>
+  <li><span class="who">OP</span><div class="what">Keep recording 30 s after landing</div><div class="how">So the last tracks time out inside the recording.</div></li>
+</ol>
+<div class="note">Marks only stay with a test if <kbd>● Record</kbd> is running. Pressed without it, they go to <code>marks.jsonl</code> in the recordings folder only, and the page warns you.</div>
+
+<h2><span class="ph">4</span>Stop and check</h2>
+<ol class="steps" data-phase="stop">
+  <li><span class="who">OP</span><div class="what">Press <kbd>■ Stop recording</kbd></div><div class="how">Stop it yourself before disarming. DISARM would also stop and save it, but stopping it yourself makes sure the test ends where you meant it to.</div></li>
+  <li><span class="who">OP</span><div class="what">Check it saved</div><div class="how"><kbd>◷ Events</kbd> → <b>Flight recordings</b>: your name, duration, frame count and marks. Below it, the named event with the same name.</div></li>
+  <li><span class="who">OP</span><div class="what">Press <kbd>DISARM</kbd> and confirm "DISARM s2m?"</div><div class="how">The button turns <b style="color:#f59e0b">■ DISARMED</b> and an amber frame appears round the map. The array websockets close and every output to TAK, FAAD, MEDUSA and REST is muted; CoT in stays open. Disarmed, the detection events stay clean until the next test's T-10. <kbd>▶ Sim</kbd> and <kbd>▶ Re-track</kbd> still work (map only), so post-mission review doesn't need you to arm.</div></li>
+  <li><span class="who">DATA</span><div class="what">Collect truth logs from the RED air team</div><div class="how">(1) The <b>GPS CSV</b> (TAK track export), one per tracker. (2) The <b>drone's own GPS</b> log: eBee: eMotion → flight log export (GUTMA <code>.json</code>), one per flight or one for the day. One file per source covering every test of the day is fine: <kbd>⇪ GPS to all</kbd> splits it onto each test. (3) FAAD's log of the window, if FAAD keeps one.</div></li>
+</ol>
+
+<h2><span class="ph">5</span>After the mission (same day)</h2>
+<ol class="steps" data-phase="post">
+  <li><span class="who">DATA</span><div class="what">Attach every truth source: <kbd>⇪ GPS to all</kbd></div><div class="how"><kbd>◷ Events</kbd> → <kbd>⇪ GPS to all</kbd> (panel header) and pick every GPS file at once: each tracker's CSV and the drone's logs. Each file is cut onto every flight recording and detection event in its time span, so two tests flown before the GPS arrives each get their own part. The summary says what went where. A recording's own <kbd>⇪ GPS</kbd> does the same for that one recording. Each file is drawn in its own colour; a file uploaded again with the same name replaces its earlier upload.</div></li>
+  <li><span class="who">DATA</span><div class="what">Re-track to check</div><div class="how"><kbd>▶ Re-track</kbd>: the recording runs through the current tracker, with a dot per GPS source (and callsign) and your notes popping up at their times (ticks on the slider). Map only: nothing goes to TAK, FAAD or the camera.</div></li>
+  <li><span class="who">DATA</span><div class="what">Archive</div><div class="how"><kbd>⬇ Raw data</kbd> (every websocket frame from every real array, as received) and <kbd>⬇ Download</kbd> on the named event (2 Hz map snapshots: s2m tracks, FAAD tracks, camera, marks). Keep them with the truth files and test card in <code>Tests/&lt;date&gt;/&lt;test ID&gt;/</code>.</div></li>
+  <li><span class="who">DATA</span><div class="what">Compare against truth</div><div class="how">Score the recording against the truth (metrics below). For now, ask Claude for a scored comparison of the recording.</div></li>
+  <li><span class="who">TD</span><div class="what">Debrief and sign off</div><div class="how">Metrics table, notes, anomalies, and the actions for the next test (e.g. array heading corrections).</div></li>
+  <li><span class="who">DATA</span><div class="what">Delete only after archiving</div><div class="how"><kbd>🗑 Delete</kbd> removes one recording or event for good; <b>Delete all</b> clears every detection event. Neither can be undone.</div></li>
+</ol>
+<div class="note tbd">Where do archives go beyond the SSD (network share, cloud, a second drive)? Who signs off?</div>
+
+<h2>Post-mission comparison: metrics</h2>
+<div class="tablewrap"><table>
+  <tr><th>Metric</th><th>How it is measured</th><th>Target</th></tr>
+  <tr><td>Detection</td><td>First detection time and range per array; % of airborne time with any track, and with a fix from 2+ arrays</td><td class="t">TBD</td></tr>
+  <tr><td>Bearing accuracy</td><td>Per array: median bearing error vs truth and its spread. Fixed offsets are heading errors to correct.</td><td>|bias| &lt; 3°</td></tr>
+  <tr><td>Position error</td><td>Distance from truth: fixes, and single-array tracks (median and 90th percentile)</td><td class="t">TBD</td></tr>
+  <tr><td>Height error</td><td>Track altitude minus truth (AGL)</td><td class="t">TBD</td></tr>
+  <tr><td>Track continuity</td><td>Track IDs per flight (ideal: 1), gaps over 5 s, hand-offs between arrays</td><td class="t">TBD</td></tr>
+  <tr><td>FAAD picture</td><td>FAAD's tracks vs truth and vs s2m's; s2m → FAAD delay</td><td class="t">TBD</td></tr>
+  <tr><td>Camera</td><td>Time from cue to slew to lock</td><td class="t">TBD</td></tr>
+</table></div>
+<div class="note tbd">Pass/fail targets for each metric. Should the dashboard score a recording itself (a <b>Score vs truth</b> button that makes this table)?</div>
+
+<h2>Reference: what each file holds</h2>
+<div class="tablewrap"><table>
+  <tr><th>File (on the 2 TB SSD)</th><th>What</th></tr>
+  <tr><td>Flight recording: <kbd>⬇ Raw data</kbd><br><code>/mnt/ssd/s2m/recordings/replay-&lt;stamp&gt;.jsonl</code></td><td>Every websocket frame from every real array connected during the recording, untouched, with arrival time. Not only the arrays that tracked the target: a future tracker may use the others. SIM and REPLAY arrays are left out. This is what a re-track replays.</td></tr>
+  <tr><td><code>replay-&lt;stamp&gt;.meta.json</code></td><td>Name, start, end, frame count, marks.</td></tr>
+  <tr><td><code>replay-&lt;stamp&gt;.truth.json</code></td><td>GPS truth sources attached, one per uploaded file.</td></tr>
+  <tr><td>Event: <kbd>⬇ Download</kbd><br><code>/mnt/ssd/s2m/events/&lt;id&gt;.json.gz</code></td><td>What the map showed, twice a second: s2m tracks and cues, CoT tracks (FAAD's included), camera, truth, marks. <code>&lt;id&gt;.truth.json</code>: its GPS truth.</td></tr>
+  <tr><td><code>/mnt/ssd/s2m/recordings/marks.jsonl</code></td><td>Every mark ever pressed, with the recording and event it went into.</td></tr>
+</table></div>
+</div>
+<script>
+"use strict";
+// Ticks: per viewer, in this browser (a convenience; nothing depends on it).
+const KEY = "s2m-sop-ticks";
+let ticks = {};
+try { ticks = JSON.parse(localStorage.getItem(KEY) || "{}"); } catch (e) {}
+const save = () => { try { localStorage.setItem(KEY, JSON.stringify(ticks)); } catch (e) {} };
+document.querySelectorAll("ol.steps").forEach(ol => {
+  [...ol.children].forEach((li, i) => {
+    const id = ol.dataset.phase + i, cb = document.createElement("input");
+    cb.type = "checkbox"; cb.checked = !!ticks[id];
+    li.classList.toggle("done", cb.checked);
+    cb.onchange = () => { ticks[id] = cb.checked; li.classList.toggle("done", cb.checked); save(); };
+    li.prepend(cb);
+  });
+});
+document.getElementById("reset").onclick = () => {
+  if (!confirm("Untick every step for a new test?")) return;
+  ticks = {}; save();
+  document.querySelectorAll("ol.steps input").forEach(cb => { cb.checked = false; cb.parentElement.classList.remove("done"); });
+};
+// Live readiness: arm state, storage, arrays, inbound CoT, detections, recording.
+const esc = s => String(s).replace(/[&<>"']/g, c => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;" }[c]));
+const tb = b => b >= 1e12 ? (b / 1e12).toFixed(1) + " TB" : (b / 1e9).toFixed(0) + " GB";
+const ago = s => s < 90 ? Math.round(s) + " s ago" : s < 5400 ? Math.round(s / 60) + " min ago" : Math.round(s / 3600) + " h ago";
+async function live() {
+  const out = [];
+  try {
+    const get = u => fetch(u).then(r => r.ok ? r.json() : null).catch(() => null);
+    const [arm, store, st, nodes, tr, evs, rec] = await Promise.all(
+      ["/api/arm", "/api/storage", "/api/status", "/api/s2m/nodes", "/api/tracks", "/api/events", "/api/record"].map(get));
+    if (!arm) throw new Error("down");
+    out.push(arm.armed ? ["ok", "<b>● ARMED</b>"] : ["dis", "<b>■ DISARMED</b> · T-30 checks; ARM at T-10"]);
+    if (store) {
+      const r = store.recordings, e = store.events;
+      const bad = [r, e].filter(x => !x.ok);
+      out.push(bad.length ? ["bad", `<b>Storage missing</b>: ${bad.map(x => esc(x.dir)).join(", ")}. Nothing can be saved: is the SSD plugged in?`]
+        : [r.free > 20e9 ? "ok" : "warn", `Storage <b>${esc(r.mount || "?")}</b> · ${r.free != null ? tb(r.free) + " free" : "?"}`]);
+    }
+    if (st) {
+      const sens = st.filter(d => d.sensor || /sensor/i.test(d.group || ""));
+      const ok = sens.filter(d => d.status === "green").length;
+      out.push([ok === sens.length ? "ok" : ok ? "warn" : "bad", `Arrays steady <b>${ok}/${sens.length}</b>`]);
+    }
+    if (nodes) {
+      const up = nodes.filter(n => n.status && n.status.connected).length;
+      out.push(arm.armed ? [up === nodes.length ? "ok" : up ? "warn" : "bad", `Array websockets <b>${up}/${nodes.length}</b>`]
+        : ["dis", "Array websockets closed (disarmed)"]);
+    }
+    if (tr) {
+      const nf = tr.filter(t => t.src === "faad").length, nt = tr.length - nf;
+      out.push([nt ? "ok" : "warn", nt ? `TAK tracks in <b>${nt}</b>` : "No TAK tracks in"]);
+      out.push([nf ? "ok" : "warn", nf ? `FAAD tracks in <b>${nf}</b>` : "No FAAD tracks in"]);
+    }
+    if (evs) {
+      const last = Math.max(0, ...evs.filter(m => !m.label).map(m => m.detect_end || m.end || 0));
+      const s = Date.now() / 1000 - last;
+      out.push(last ? [arm.armed && s < 300 ? "ok" : "", `Last detection <b>${ago(s)}</b>`] : ["", "No detection events"]);
+    }
+    if (rec) out.push([rec.recording ? "ok" : "", rec.recording ? `● Recording <b>${esc(rec.label)}</b> · ${Math.floor(rec.elapsed_s / 60)}:${String(Math.floor(rec.elapsed_s % 60)).padStart(2, "0")} · ${rec.marks ? rec.marks.length : 0} marks` : "Not recording"]);
+  } catch (e) { out.push(["bad", "s2m not answering"]); }
+  document.getElementById("live").innerHTML = out.map(([c, h]) => `<span class="chip ${c}">${h}</span>`).join("");
+}
+live(); setInterval(live, 3000);
+</script>
+</body>
+</html>

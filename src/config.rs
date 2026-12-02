@@ -47,6 +47,13 @@ pub struct SensorsCfg {
     /// heavy (about 10 grids a second per node) and only that uses it.
     #[serde(skip)]
     pub range_estimate: bool,
+    /// Array height above the terrain under it, metres. The arrays' GPS
+    /// altitude is not used (it is height above sea level and noisy): an
+    /// array's height is the terrain grid plus this. None = use the GPS.
+    pub mast_m: Option<f64>,
+    /// Per-array heights above the terrain that differ from `mast_m` (an array
+    /// on a roof), by node name with or without "-sensor".
+    pub masts: std::collections::HashMap<String, f64>,
 }
 
 impl Default for SensorsCfg {
@@ -59,6 +66,8 @@ impl Default for SensorsCfg {
             filtered: true,
             poll_s: 5.0,
             range_estimate: false,
+            mast_m: None,
+            masts: Default::default(),
         }
     }
 }
@@ -227,10 +236,18 @@ pub struct DashCfg {
     pub cot_port: u16,
     pub cot_iface: String,
     pub cot_stale_s: f64,
+    /// Unicast CoT (FAAD's tracks sent back to us): UDP and TCP ports.
+    /// CoT from `faad_hosts` (plus the host of any output named FAAD) counts
+    /// as FAAD's on every port, the SA multicast port included.
+    pub faad_hosts: Vec<std::net::IpAddr>,
+    pub cot_unicast_udp: Vec<u16>,
+    pub cot_unicast_tcp: Vec<u16>,
     /// The sim camera's CoT port (camera.sim in settings.local.json).
     pub simcam_port: u16,
     /// Detection event recordings: folder (in `dir`), how many kept, pre-roll and tail.
     pub events_dir: PathBuf,
+    /// Recorded flights (replay-<stamp>.jsonl) that can be replayed into s2m.
+    pub replay_dir: PathBuf,
     pub events_keep: usize,
     pub event_pre_s: f64,
     pub event_post_s: f64,
@@ -255,8 +272,12 @@ impl Default for DashCfg {
             cot_port: env("COT_PORT", "6969").parse().unwrap_or(6969),
             cot_iface: env("COT_IFACE", ""),
             cot_stale_s: env("COT_STALE_SEC", "60").parse().unwrap_or(60.0),
+            cot_unicast_udp: vec![4242, 8087, 17012, 22500],
+            cot_unicast_tcp: vec![8087],
+            faad_hosts: vec![],
             simcam_port: env("SIMCAM_PORT", "18999").parse().unwrap_or(18999),
             events_dir: env("EVENTS_DIR", "events").into(),
+            replay_dir: "logs/live".into(),
             events_keep: env("EVENTS_KEEP", "500").parse().unwrap_or(500),
             event_pre_s: env("EVENT_PRE_S", "15").parse().unwrap_or(15.0),
             event_post_s: env("EVENT_POST_S", "15").parse().unwrap_or(15.0),
@@ -332,11 +353,32 @@ pub struct FuseCfg {
     /// At most one update per track per this many seconds to the outputs
     /// (TAK CoT, MEDUSA, REST); the dashboard gets every update (interval_s).
     pub output_interval_s: f64,
+    /// A lost track is remembered (position, velocity, altitude) this long; a
+    /// new detection on any array where it should be by now continues it.
+    pub rejoin_s: f64,
+    /// A fix's altitude is carried to the single-array track this long...
+    pub alt_carry_s: f64,
+    /// ...its uncertainty growing by this much a second (climb or descent).
+    pub alt_drift_mps: f64,
+    /// Fastest believable target (Group 1-3 UAS), m/s.
+    pub max_speed_mps: f64,
 }
 
 impl Default for FuseCfg {
     fn default() -> Self {
-        Self { window_s: 2.0, confirm_s: 0.5, hold_s: 1.0, coast_s: 5.0, target_speed_mps: 15.0, interval_s: 0.5, output_interval_s: 0.5 }
+        Self {
+            window_s: 2.0,
+            confirm_s: 0.5,
+            hold_s: 1.0,
+            coast_s: 5.0,
+            target_speed_mps: 15.0,
+            interval_s: 0.5,
+            output_interval_s: 0.5,
+            rejoin_s: 30.0,
+            alt_carry_s: 60.0,
+            alt_drift_mps: 2.0,
+            max_speed_mps: 50.0,
+        }
     }
 }
 

@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Network Status</title>
+<title>CRUCIBLE</title>
 <link rel="stylesheet" href="/vendor/leaflet/leaflet.css">
 <script src="/vendor/leaflet/leaflet.js"></script>
 <style>
@@ -125,8 +125,30 @@
   .badge { display:inline-block; font-size:11px; font-weight:600; padding:1px 6px; border-radius:4px; margin-left:6px; }
   .badge.fix { background:#dc2626; color:#fff; } .badge.bearing { background:#f97316; color:#111; }
   .badge.rec { background:var(--red); color:#fff; animation:blink 1.2s infinite; }
+  .badge.gps { background:#f8fafc; color:#0f172a; }
   @keyframes blink { 50% { opacity:.4; } }
   .evempty { color:var(--muted); padding:14px 12px; font-size:13px; }
+  .evsecrow { display:flex; align-items:center; justify-content:space-between; gap:8px; }
+  .evsecrow .delall { font:inherit; font-size:11px; font-weight:600; letter-spacing:0; text-transform:none; color:#fca5a5; background:transparent;
+    border:1px solid #7f1d1d; border-radius:5px; padding:2px 8px; cursor:pointer; }
+  .evsec { padding:7px 12px; font-size:11px; font-weight:700; letter-spacing:.06em; text-transform:uppercase;
+    color:var(--muted); background:rgba(255,255,255,.03); border-bottom:1px solid var(--line); }
+  .ev .lbl { color:#93c5fd; }
+  .ev .acts { margin-top:5px; display:flex; gap:6px; flex-wrap:wrap; }
+  .ev .acts a, .ev .acts button { font-size:12px; padding:2px 8px; border-radius:5px; border:1px solid var(--line);
+    background:var(--card); color:var(--text); text-decoration:none; cursor:pointer; }
+  .ev .acts .go { background:var(--accent); border-color:var(--accent); }
+  #recBtn.on { background:var(--red); color:#fff; border-color:var(--red); }
+  #rtBar { display:none; position:absolute; z-index:1001; left:10px; right:10px; bottom:10px;
+    background:rgba(26,33,41,.96); border:1px solid #93c5fd; border-radius:10px; padding:8px 12px;
+    align-items:center; gap:10px; flex-wrap:wrap; }
+  #rtBar.open { display:flex; }
+  #rtBar button { background:var(--card); color:var(--text); border:1px solid var(--line); padding:6px 12px; min-width:44px; }
+  #rtBar button.primary { background:var(--accent); border-color:var(--accent); }
+  #rtSlider { flex:1; min-width:140px; accent-color:#93c5fd; }
+  #rtTime { font:600 13px/1.2 ui-monospace, monospace; white-space:nowrap; }
+  #rtTitle { color:var(--muted); font-size:12px; width:100%; }
+  .rtbadge { background:#93c5fd; color:#0f172a; font-weight:700; font-size:11px; padding:2px 7px; border-radius:4px; letter-spacing:.05em; }
   #replayBar { display:none; position:absolute; z-index:1000; left:10px; right:10px; bottom:10px;
     background:rgba(26,33,41,.96); border:1px solid var(--line); border-radius:10px; padding:8px 12px;
     align-items:center; gap:10px; flex-wrap:wrap; }
@@ -192,12 +214,20 @@
     .outrow > :not(.dot):not(.name) { grid-column:2; }
     .outrow .actions { justify-content:flex-start; }
   }
+  #mapClock { position:absolute; z-index:1002; top:44px; left:50%; transform:translateX(-50%); pointer-events:none;
+    background:rgba(15,20,25,.88); border:1px solid rgba(255,255,255,.18); border-radius:8px; padding:5px 12px;
+    display:flex; align-items:baseline; gap:10px; color:#f8fafc; white-space:nowrap; }
+  #mapClock .cd { font:600 12px/1 -apple-system, system-ui, sans-serif; color:#cbd5e1; }
+  #mapClock .ct { font:700 20px/1 ui-monospace, "SF Mono", Menlo, Consolas, monospace; letter-spacing:.02em; font-variant-numeric:tabular-nums; }
+  #mapClock .ct small { font-size:14px; color:#cbd5e1; }
+  #mapClock .cm { font:700 10px/1 -apple-system, system-ui, sans-serif; letter-spacing:.08em; padding:3px 6px; border-radius:4px; background:#16a34a; color:#fff; }
+  #mapClock .cm.REPLAY { background:#ef4444; } #mapClock .cm.RE-TRACK { background:#93c5fd; color:#0f172a; } #mapClock .cm.REC { background:#dc2626; }
 </style>
 </head>
 <body>
 <div class="wrap">
   <header>
-    <h1>Network Status</h1>
+    <h1>CRUCIBLE</h1>
     <div class="tabs">
       <button class="tab on" data-tab="status">Status</button>
       <button class="tab" data-tab="map">Map</button>
@@ -205,7 +235,7 @@
     </div>
     <div class="summary" id="summary"></div>
   </header>
-  <div class="err" id="err">Lost connection to monitor.py. Is it still running?</div>
+  <div class="err" id="err">Lost connection to s2m (no answer for a few seconds). Is it running? Try ./restart.sh</div>
 
   <!-- STATUS VIEW -->
   <div id="statusView">
@@ -269,19 +299,22 @@
   <div id="mapView">
     <div class="maptools">
       <button class="ghost" id="refreshGps" title="Re-sample each sensor's GPS (10 readings averaged) and lock it">↻ Refresh sensor GPS</button>
-      <span class="legend"><span class="lg circle"></span> Radio <span class="lg square"></span> Sensor ▲ CoT track</span>
+      <span class="legend"><span class="lg circle"></span> Radio <span class="lg square"></span> Sensor ▲ CoT track <span style="color:#f97316">▲ FAAD</span></span>
       <button class="ghost" onclick="location.href='/3d'" title="3D view: search volumes in the air, tilt and rotate">⛰ 3D view</button>
       <button class="ghost" id="evToggle" title="Recorded detection events: replay them on the map">◷ Events</button>
       <button class="ghost" id="poiBtn" title="Drag a box on the map: detections nearest a POI box get the camera">▭ POI box</button>
       <button class="ghost" id="simBtn" title="Run a simulated swarm">▶ Sim</button>
+      <button class="ghost" id="recBtn" title="Record every array's raw data under a name, for replay through the tracker">● Record</button>
+      <button class="ghost" onclick="window.open('/sop','_blank')" title="How to capture a test: step-by-step SOP and checklist">📋 Test SOP</button>
       <span id="trackcount" class="mapmsg"></span>
       <span id="camstat" class="mapmsg"></span>
       <span id="gpsmsg" class="mapmsg"></span>
     </div>
     <div id="mapWrap">
+      <div id="mapClock"><span class="cm" id="clkMode">LIVE</span><span class="cd" id="clkDate"></span><span class="ct" id="clkTime"></span></div>
       <div id="map"></div>
       <div id="evPanel">
-        <div class="evhead"><span>Detection events</span><button id="evClose" title="Close">✕</button></div>
+        <div class="evhead"><span>Detection events</span><button id="evGpsAll" class="tkGpsAll" title="Upload GPS that covers several tests: one file per source for the whole day (each tracker's CSV, the drone's flight logs). Each is cut onto every flight recording and detection event in its time span. Pick several files at once.">⇪ GPS to all</button><button id="evClose" title="Close">✕</button></div>
         <div id="evList"><div class="evempty">Loading…</div></div>
       </div>
       <div id="replayBar">
@@ -293,10 +326,20 @@
         <select id="rpSpeed" title="Playback speed"><option value="1">1×</option><option value="2">2×</option><option value="4">4×</option><option value="0.5">½×</option></select>
         <div id="rpTitle"></div>
       </div>
+      <div id="rtBar">
+        <span class="rtbadge">RE-TRACK</span>
+        <button class="primary" id="rtPlay" title="Pause / resume">❚❚</button>
+        <button id="rtStop" title="Stop the re-track (its event is saved)">■ Stop</button>
+        <input type="range" id="rtSlider" min="0" max="1" step="1" value="0" title="Jump to a point in the flight">
+        <span id="rtTime"></span>
+        <select id="rtSpeed" title="Re-track speed"><option value="0.5">½×</option><option value="1" selected>1×</option><option value="2">2×</option><option value="4">4×</option><option value="8">8×</option></select>
+        <div id="rtTitle"></div>
+      </div>
     </div>
     <p class="mapnote" id="mapnote"></p>
   </div>
 </div>
+<script src="/testkit.js"></script>
 <script>
 const LABEL = { green:"Steady", yellow:"Packet drops", red:"Offline", pending:"Checking…" };
 const COLOR = { green:"#22c55e", yellow:"#eab308", red:"#ef4444", pending:"#64748b" };
@@ -509,9 +552,20 @@ async function tick(force) {
       if (!rp) poiRefresh();
     }
     if (window.simShow && live.sim) window.simShow(live.sim);
+    if (window.recShow && live.record) window.recShow(live.record);
+    if (window.replayShow && live.replay) window.replayShow(live.replay);
+    tickFails = 0;
     $("err").style.display = "none";
-  } catch (e) { $("err").style.display = "block"; }
+  } catch (e) {
+    // One failed update is normal (a request cut off when the tab was hidden
+    // or the page left and came back); only a run of them means s2m is gone.
+    console.warn("live update failed:", e);
+    if (++tickFails >= 10) $("err").style.display = "block";
+  }
 }
+let tickFails = 0;
+document.addEventListener("visibilitychange", () => { if (!document.hidden) tickFails = 0; });
+window.addEventListener("pageshow", () => { tickFails = 0; });
 async function liveLoop() {
   const t0 = Date.now();
   await tick();
@@ -1009,7 +1063,10 @@ function rpShow() {
   priorityTrack = f.triage && f.triage.target ? f.triage.target.track : null;
   updateCamera(f.simcam || null, f.triage || null);
   updateCues(f.cues);
+  drawTruth2d(rp.truth ? truthAt(rp.truth, rp.t) : (f.truth || []), rpTruthObjs, true);
   $("rpSlider").value = rp.t - m.start;
+  TK.follow("rp", m.marks, rp.t);
+  TK.ticks($("rpSlider"), m.marks, m.start, m.end - m.start);
   const rel = rp.t - m.detect_start;
   const phase = rel < 0 ? `${(-rel).toFixed(1)} s before detection`
     : rp.t <= m.detect_end ? `detection +${rel.toFixed(1)} s` : `${(rp.t - m.detect_end).toFixed(1)} s after detection`;
@@ -1037,7 +1094,9 @@ async function rpStart(id) {
   } catch (e) { alert("Could not load event: " + e.message); return; }
   if (!ev.frames.length) return;
   clearInterval(rpTimer);
-  rp = { meta: ev.meta, frames: ev.frames, t: ev.meta.start, playing:false, speed:+$("rpSpeed").value };
+  rp = { meta: ev.meta, frames: ev.frames, t: ev.meta.start, playing:false, speed:+$("rpSpeed").value, truth:null };
+  TK.reset("rp");
+  try { const tr = await fetch("/api/events/" + encodeURIComponent(id) + "/truth"); if (tr.ok) rp.truth = (await tr.json()).points; } catch (e) {}
   $("rpSlider").max = ev.meta.end - ev.meta.start;
   const m = ev.meta, names = m.tracks.map(t => t.replace(/^s2m-/, "SQH ")).join(", ");
   $("rpTitle").textContent = `Event ${hhmmss(m.start)}–${hhmmss(m.end)} · ${m.nodes.join(", ") || "no arrays"} · ${names}`
@@ -1057,33 +1116,151 @@ async function rpStart(id) {
 function rpStop() {
   clearInterval(rpTimer);
   rp = null;
+  drawTruth2d([], rpTruthObjs, true);
   $("replayBar").classList.remove("open");
   updateCues._sig = null;
   evRender();
   tick(true);  // straight back to the live feed
 }
+let flights = [], replayState = {};
+function flightRows() {
+  if (!flights.length) return "";
+  const rs = replayState || {};
+  return `<div class="evsec">Flight recordings (raw array data)</div>` + flights.map(f => {
+    const dur = f.start && f.end ? ` · ${mmssT(f.end - f.start)}` : "";
+    const day = f.start ? new Date(f.start * 1000).toLocaleDateString([], { month:"short", day:"numeric" }) + " " + hhmmss(f.start) : f.name;
+    const on = rs.running && rs.name === f.name;
+    const act = on
+      ? `<button data-rtstop="1">■ Stop re-track · ${mmssT(rs.at_s || 0)}${dur ? " /" + dur.slice(2) : ""}</button>`
+      : `<button class="go" data-rt="${esc(f.name)}" title="Feed this recording into s2m now, at real speed, tracked by the current tracker. Map and event list only: nothing goes to TAK, FAAD or the camera.">▶ Re-track</button>`;
+    return `<div class="ev" style="cursor:default"><div class="t"><span class="lbl">${esc(f.label)}</span>${f.truth ? '<span class="badge gps">GPS</span>' : ""}</div>
+      <div class="m">${day}${dur} · ${f.frames != null ? f.frames + " frames · " : ""}${f.mb} MB</div>${TK.summary(f.marks)}
+      <div class="acts">${act}<a href="/api/replay/${encodeURIComponent(f.name)}/raw" download title="Download the raw array data: every websocket frame from every real array, as received (JSON lines)">⬇ Raw data</a><button data-gps="/api/replay/${encodeURIComponent(f.name)}/truth" title="Upload the drone's GPS log (CSV, or flight-log JSON). Points in this recording's time window are kept and shown whenever it is re-tracked.">⇪ GPS</button>${on ? "" : `<button class="del" data-del="/api/replay/${encodeURIComponent(f.name)}" data-what="${esc('the recording "' + f.label + '"')}" title="Delete this recording">🗑 Delete</button>`}</div></div>`;
+  }).join("");
+}
+// The "Detection events" sub-header, with Delete all for the events below it.
+function evSecHead() {
+  const n = evList.filter(m => !m.recording).length;
+  return `<div class="evsec evsecrow"><span>Detection events</span>${n ? `<button class="delall" data-delall="1" title="Delete every detection event below (one still recording is kept). Flight recordings are not touched.">🗑 Delete all</button>` : ""}</div>`;
+}
+const mmssT = s => `${String(Math.floor(s / 60)).padStart(2, "0")}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
 function evRender() {
   const sel = rp && rp.meta.id;
-  $("evList").innerHTML = evList.length ? evList.map(m => {
+  $("evList").innerHTML = flightRows() + evSecHead() + (evList.length ? evList.map(m => {
     const kinds = m.kinds.map(k => `<span class="badge ${esc(k)}">${k === "fix" ? "fix" : "bearing"}</span>`).join("");
     const dur = Math.round(m.detect_end - m.detect_start);
     const day = new Date(m.start * 1000).toLocaleDateString([], { month:"short", day:"numeric" });
+    const span = m.label ? `${mmssT((m.end || m.start) - m.start)} recorded` : `${dur} s detected`;
     return `<div class="ev${m.id === sel ? " sel" : ""}" data-ev="${esc(m.id)}">
-      <div class="t">${day} ${hhmmss(m.detect_start)}${kinds}${m.recording ? '<span class="badge rec">REC</span>' : ""}</div>
-      <div class="m">${dur} s detected · ${m.tracks.length} track${m.tracks.length === 1 ? "" : "s"} · ${esc(m.nodes.join(", ") || "?")}</div>
+      <div class="t">${m.label ? `<span class="lbl">${esc(m.label)}</span><br>` : ""}${day} ${hhmmss(m.label ? m.start : m.detect_start)}${kinds}${m.truth ? '<span class="badge gps">GPS</span>' : ""}${m.recording ? '<span class="badge rec">REC</span>' : ""}</div>
+      <div class="m">${span} · ${m.tracks.length} track${m.tracks.length === 1 ? "" : "s"} · ${esc(m.nodes.join(", ") || "?")}</div>${TK.summary(m.marks)}
+      <div class="acts"><a href="/api/events/${encodeURIComponent(m.id)}?download=1" download title="Download this event (map snapshots, gzipped JSON)">⬇ Download</a><button data-gps="/api/events/${encodeURIComponent(m.id)}/truth" title="Upload the drone's GPS log (CSV, or flight-log JSON). Points in this event's time window are kept and drawn when it is played back.">⇪ GPS</button>${m.recording ? "" : `<button class="del" data-del="/api/events/${encodeURIComponent(m.id)}" data-what="${esc("this event" + (m.label ? ' "' + m.label + '"' : ""))}" title="Delete this event">🗑 Delete</button>`}</div>
     </div>`;
-  }).join("") : `<div class="evempty">No detection events yet. Each one is recorded from 15 s before a detection to 15 s after it ends.</div>`;
+  }).join("") : `<div class="evempty">No detection events yet. Each one is recorded from 15 s before a detection to 15 s after it ends.</div>`);
 }
 async function evRefresh() {
   if (!$("evPanel").classList.contains("open")) return;
-  try { evList = await (await fetch("/api/events")).json(); } catch (e) { return; }
+  try {
+    const [e, f] = await Promise.all([fetch("/api/events"), fetch("/api/replay")]);
+    evList = await e.json();
+    const fr = await f.json();
+    flights = fr.flights || []; replayState = fr;
+  } catch (e) { return; }
   evRender();
 }
+function gpsUpload(url) {
+  const inp = document.createElement("input");
+  inp.type = "file"; inp.accept = ".csv,.json,text/csv,text/plain,application/json";
+  inp.onchange = async () => {
+    const f = inp.files[0];
+    if (!f) return;
+    try {
+      const r = await fetch(url + "?file=" + encodeURIComponent(f.name), { method:"POST", headers:{ "Content-Type":"text/csv" }, body: await f.text() });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(j.error || "HTTP " + r.status);
+      alert(`GPS attached: ${j.points} points in the time window.`);
+    } catch (e) { alert("GPS upload: " + e.message); }
+    evRefresh();
+  };
+  inp.click();
+}
+async function retrack(name, stop) {
+  try {
+    const r = await fetch(stop ? "/api/replay/stop" : "/api/replay", { method:"POST", headers:{ "Content-Type":"application/json" },
+      body: stop ? null : JSON.stringify({ name, speed: 1 }) });
+    if (!r.ok && r.status !== 409) throw new Error((await r.json().catch(() => ({}))).error || "HTTP " + r.status);
+  } catch (e) { alert("Re-track: " + e.message); }
+  evRefresh();
+}
+// The re-track bar: shown while a recording is fed through the tracker.
+let rtDrag = false;
+function rtBarShow(st) {
+  const on = !!(st && st.running);
+  $("rtBar").classList.toggle("open", on);
+  if (!on) return;
+  const f = flights.find(x => x.name === st.name);
+  Object.assign(rtClock, { base: f && f.start ? f.start + (st.at_s || 0) : 0, at: performance.now(), speed: st.speed || 1, paused: !!st.paused });
+  $("rtSlider").max = Math.max(1, Math.round(st.span_s || 1));
+  if (!rtDrag) $("rtSlider").value = Math.round(st.at_s || 0);
+  $("rtPlay").textContent = st.paused ? "▶" : "❚❚";
+  $("rtTime").textContent = `${mmssT(st.at_s || 0)} / ${mmssT(st.span_s || 0)}${st.paused ? " · paused" : ""}`;
+  if (document.activeElement !== $("rtSpeed")) $("rtSpeed").value = String(st.speed || 1);
+  const mk = st.marks || [], mt0 = mk.length ? mk[0].t - mk[0].at_s : 0;  // the recording's first frame time
+  TK.follow("rt", mk, mt0 + (st.at_s || 0));
+  TK.ticks($("rtSlider"), mk, mt0, st.span_s || 0);
+  const t0 = f && f.start;
+  $("rtTitle").textContent = `${f ? f.label : st.name} through the current tracker${t0 ? " · flown " + hhmmss(t0 + (st.at_s || 0)) : ""}`
+    + ` · map only (not sent to TAK, FAAD or the camera) · recorded as an event${(st.truth || []).length ? " · coloured dots = GPS truth, one colour per source" : ""}`;
+}
+async function rtControl(body) {
+  try { const r = await fetch("/api/replay/control", { method:"POST", headers:{ "Content-Type":"application/json" }, body: JSON.stringify(body) });
+        if (r.ok) rtBarShow(await r.json()); } catch (e) {}
+}
+$("rtPlay").addEventListener("click", () => rtControl({ paused: $("rtPlay").textContent !== "▶" }));
+$("rtStop").addEventListener("click", () => retrack(null, true));
+$("rtSlider").addEventListener("input", () => { rtDrag = true; $("rtTime").textContent = `${mmssT(+$("rtSlider").value)} (jump)`; });
+$("rtSlider").addEventListener("change", () => { rtDrag = false; rtControl({ seek_s: +$("rtSlider").value }); });
+$("rtSpeed").addEventListener("change", () => rtControl({ speed: +$("rtSpeed").value }));
+fetch("/api/replay").then(r => r.json()).then(fr => { flights = fr.flights || []; }).catch(() => {});
+window.replayShow = st => {
+  window.replayTruth = (st && st.running && st.truth) || [];
+  if (!rp) rtBarShow(st);
+  const was = replayState && replayState.running, now = st && st.running;
+  replayState = Object.assign(replayState || {}, st || {});
+  if (!$("evPanel").classList.contains("open")) return;
+  if (was !== now) { evRender(); return; }
+  // Running: update the timer in place. Re-rendering the list every tick would
+  // swap the Stop button out from under a click.
+  const b = document.querySelector("[data-rtstop]");
+  if (b && now) {
+    const f = flights.find(x => x.name === st.name), dur = f && f.start && f.end ? " / " + mmssT(f.end - f.start) : "";
+    b.textContent = `■ Stop re-track · ${mmssT(st.at_s || 0)}${dur}`;
+  }
+};
 $("poiBtn").addEventListener("click", () => { if (mapReady) poiStart(); });
 document.addEventListener("keydown", e => { if (e.key === "Escape" && poiDraw) poiCancel(); });
 $("evToggle").addEventListener("click", () => { $("evPanel").classList.toggle("open"); evRefresh(); });
 $("evClose").addEventListener("click", () => $("evPanel").classList.remove("open"));
-$("evList").addEventListener("click", e => { const el = e.target.closest("[data-ev]"); if (el) rpStart(el.dataset.ev); });
+$("evGpsAll").addEventListener("click", e => TK.gpsAll(e.currentTarget, evRefresh));
+$("evList").addEventListener("click", e => {
+  if (e.target.closest("a[download]")) return;  // download: leave it to the browser
+  if (e.target.closest("[data-delall]")) {
+    TK.delAll(evList.filter(m => !m.recording).length).then(ok => { if (ok) { if (rp) rpStop(); evRefresh(); } });
+    return;
+  }
+  const gp = e.target.closest("[data-gps]");
+  if (gp) { gpsUpload(gp.dataset.gps); return; }
+  const dl = e.target.closest("[data-del]");
+  if (dl) {
+    if (rp && dl.dataset.del === "/api/events/" + encodeURIComponent(rp.meta.id)) rpStop();
+    TK.del(dl.dataset.del, dl.dataset.what).then(ok => { if (ok) evRefresh(); });
+    return;
+  }
+  const rt = e.target.closest("[data-rt]");
+  if (rt) { retrack(rt.dataset.rt, false); return; }
+  if (e.target.closest("[data-rtstop]")) { retrack(null, true); return; }
+  const el = e.target.closest("[data-ev]"); if (el) rpStart(el.dataset.ev);
+});
 $("rpPlay").addEventListener("click", () => rpPlay(!rp.playing));
 $("rpStop").addEventListener("click", rpStop);
 $("rpSlider").addEventListener("input", e => { if (!rp) return; rp.t = rp.meta.start + +e.target.value; rpShow(); });
@@ -1131,6 +1308,11 @@ function computeMatches(devices, tracks) {
 function trackIcon(t) {
   if (isSensor(t._dev)) return sqhIcon(COLOR[t._dev.status] || COLOR.pending);  // a SquareHead array's own CoT
   const c = AFFIL_COLOR[t.affil] || "#eab308";
+  if (t.src === "faad") {  // FAAD's own track, sent back to us: orange-edged diamond
+    const rot = t.course != null ? `transform:rotate(${t.course}deg)` : "";
+    return L.divIcon({ className:"", iconSize:[24,24], iconAnchor:[12,12],
+      html:`<svg width="24" height="24" style="${rot}"><polygon points="12,1 22,12 12,23 2,12" fill="${c}" stroke="#f97316" stroke-width="3"/><line x1="12" y1="12" x2="12" y2="2" stroke="#fff" stroke-width="1.5"/></svg>` });
+  }
   if (t.dim === "air") {
     const rot = t.course != null ? `transform:rotate(${t.course}deg)` : "";
     return L.divIcon({ className:"", iconSize:[20,20], iconAnchor:[10,10],
@@ -1150,7 +1332,7 @@ function updateTracks(data) {
   const present = new Set();
   for (const t of data) {
     present.add(t.uid);
-    const sig = `${t.affil}|${t.dim}|${Math.round(t.course ?? -1)}|${isSensor(t._dev) ? t._dev.status : ""}`;
+    const sig = `${t.src}|${t.affil}|${t.dim}|${Math.round(t.course ?? -1)}|${isSensor(t._dev) ? t._dev.status : ""}`;
     let m = trackMarkers[t.uid];
     if (!m) {
       m = trackMarkers[t.uid] = L.marker([t.lat, t.lon], { icon:trackIcon(t), zIndexOffset:1000 }).addTo(map);
@@ -1158,7 +1340,7 @@ function updateTracks(data) {
     }
     m.setLatLng([t.lat, t.lon]);
     if (m._sig !== sig) { m.setIcon(trackIcon(t)); m._sig = sig; }
-    const label = t._devName || t.name;  // prefer our custom name over the TAK serial
+    const label = (t.src === "faad" ? "FAAD · " : "") + (t._devName || t.name);  // prefer our custom name over the TAK serial
     if (m._lbl !== label) { m.setTooltipContent(esc(label)); m._lbl = label; }
     m._t = t;
     if (!m._pop) {  // built when opened, from the latest update
@@ -1169,7 +1351,7 @@ function updateTracks(data) {
         const hdg = t.course != null ? `<br>hdg ${Math.round(t.course)}°${kn}` : "";
         const alt = t.hae ? `<br>alt ${Math.round(t.hae)} m` : "";
         const portal = t._portal ? `<br><a class="portal" href="${esc(t._portal)}" target="_blank" rel="noopener">Open node portal ↗</a>` : "";
-        const sub = t._devName ? `${esc(t.name)} · ${esc(t.type)}` : esc(t.type);
+        const sub = (t.src === "faad" ? `FAAD track${t.from ? " from " + esc(t.from) : ""} · ` : "") + (t._devName ? `${esc(t.name)} · ${esc(t.type)}` : esc(t.type));
         return `<b>${esc(label)}</b><br><span style="color:#888">${sub}</span><br>${t.affil} ${t.dim}${hdg}${alt}${portal}`;
       });
     }
@@ -1177,7 +1359,8 @@ function updateTracks(data) {
   for (const uid of Object.keys(trackMarkers)) {
     if (!present.has(uid)) { map.removeLayer(trackMarkers[uid]); delete trackMarkers[uid]; }
   }
-  $("trackcount").textContent = data.length ? `${data.length} live CoT track${data.length>1?"s":""}` : "";
+  const nf = data.filter(t => t.src === "faad").length;
+  $("trackcount").textContent = data.length ? `${data.length} live CoT track${data.length>1?"s":""}${nf ? ` (${nf} from FAAD)` : ""}` : "";
 }
 
 function focusOnMap(ip) {
@@ -1282,8 +1465,9 @@ function outRender() {
   const rows = outCfg.map(o => {
     const st = o.status;
     const recentErr = st && st.last_error_t && (!st.last_sent || st.last_error_t > st.last_sent);
-    const cls = !o.enabled ? "off" : recentErr ? "err" : st && st.sent ? "up" : "";
+    const cls = !o.enabled || o.muted ? "off" : recentErr ? "err" : st && st.sent ? "up" : "";
     const state = !o.enabled ? "disabled"
+      : o.muted ? `<b style="color:#f59e0b">muted: DISARMED</b>`
       : recentErr ? `<span class="s2merr">${esc(st.last_error)}</span>`
       : st && st.last_sent ? `${st.sent} sent, last ${Math.round(now - st.last_sent)}s ago${st.dropped ? `, ${st.dropped} dropped` : ""}`
       : "nothing to send yet";
@@ -1427,18 +1611,21 @@ requestAnimationFrame(frame);
 // Simulated truth drones on the map: white, with a short trail. Made once
 // per drone and moved each update.
 const truthObjs = {};
-function drawTruth2d(list) {
+// GPS sources each get their own colour (shared with the 3D page, in testkit.js).
+function truthColor(d) { return TK.gpsColor(d); }
+function drawTruth2d(list, store = truthObjs, force = false) {
   if (typeof map === "undefined" || !mapReady) return;
   const seen = new Set();
-  for (const d of (rp ? [] : list)) {
+  for (const d of (rp && !force ? [] : list)) {
     seen.add(d.uid);
-    let o = truthObjs[d.uid];
+    let o = store[d.uid];
     if (!o) {
-      o = truthObjs[d.uid] = { pts:[], lbl:"", d,
-        trail: L.polyline([], { color:"#f8fafc", weight:1.5, opacity:0.6, dashArray:"2 4", interactive:false }).addTo(map) };
-      o.m = L.circleMarker([d.lat, d.lon], { radius:6, color:"#0f172a", weight:2, fillColor:"#f8fafc", fillOpacity:1 })
+      const col = truthColor(d);
+      o = store[d.uid] = { pts:[], lbl:"", d,
+        trail: L.polyline([], { color:col, weight:d.gps ? 2 : 1.5, opacity:0.75, dashArray:"2 4", interactive:false }).addTo(map) };
+      o.m = L.circleMarker([d.lat, d.lon], { radius:6, color:"#0f172a", weight:2, fillColor:col, fillOpacity:1 })
         .bindTooltip("", { permanent:true, direction:"left", offset:[-8,0], className:"mklabel trklabel" })
-        .bindPopup(() => `<b>${esc(o.d.name)}</b> (simulated truth: where it really is; not sent as CoT)<br>${o.d.lat.toFixed(6)}, ${o.d.lon.toFixed(6)}`
+        .bindPopup(() => `<b>${esc(o.d.name)}</b> (${o.d.gps ? "GPS truth: the drone's own GPS log" : "simulated truth: where it really is; not sent as CoT"})<br>${o.d.lat.toFixed(6)}, ${o.d.lon.toFixed(6)}`
           + `<br>${Math.round(o.d.agl)} m above ground (${Math.round(o.d.hae)} m HAE) · ${o.d.speed_mps.toFixed(0)} m/s`)
         .addTo(map);
     }
@@ -1446,16 +1633,34 @@ function drawTruth2d(list) {
     const last = o.pts[o.pts.length - 1];
     if (!last || last[0] !== d.lat || last[1] !== d.lon) {
       o.pts.push([d.lat, d.lon]);
-      if (o.pts.length > 80) o.pts.shift();  // about 20 s
+      if (o.pts.length > (d.gps ? 300 : 80)) o.pts.shift();  // sim about 20 s; GPS about 30 s
       o.trail.setLatLngs(o.pts);
     }
     glide(o.m, d.lat, d.lon);
     const lbl = `${d.uid} · ${Math.round(d.agl)} m`;
-    if (o.lbl !== lbl) { o.m.setTooltipContent(lbl); o.lbl = lbl; }
+    if (o.lbl !== lbl) { o.m.setTooltipContent(esc(lbl)); o.lbl = lbl; }
   }
-  for (const uid of Object.keys(truthObjs)) {
-    if (!seen.has(uid)) { anims.delete(truthObjs[uid].m); map.removeLayer(truthObjs[uid].m); map.removeLayer(truthObjs[uid].trail); delete truthObjs[uid]; }
+  for (const uid of Object.keys(store)) {
+    if (!seen.has(uid)) { anims.delete(store[uid].m); map.removeLayer(store[uid].m); map.removeLayer(store[uid].trail); delete store[uid]; }
   }
+}
+const rpTruthObjs = {};
+// GPS truth at time t: each drone interpolated between its fixes (none across a gap over 5 s).
+function truthAt(points, t) {
+  const by = {};
+  for (const p of points) (by[p.name] = by[p.name] || []).push(p);
+  const out = [];
+  for (const [n, ps] of Object.entries(by)) {
+    let lo = 0, hi = ps.length;
+    while (lo < hi) { const mid = (lo + hi) >> 1; if (ps[mid].t <= t) lo = mid + 1; else hi = mid; }
+    if (lo === 0 || lo === ps.length) continue;
+    const a = ps[lo - 1], b = ps[lo];
+    if (b.t - a.t > 5) continue;
+    const f = (t - a.t) / (b.t - a.t), L = (x, y) => x + f * (y - x);
+    out.push({ uid:"GPS " + n, name:n + " (GPS truth)", lat:L(a.lat, b.lat), lon:L(a.lon, b.lon), hae:L(a.hae, b.hae),
+      agl:(a.agl != null && b.agl != null) ? L(a.agl, b.agl) : L(a.hae, b.hae), speed_mps:b.speed || 0, gps:true });
+  }
+  return out;
 }
 
 // Simulated drones the camera has taken down: a red cross for 20 s.
@@ -1495,7 +1700,7 @@ function drawKills2d(kills) {
         + " Tracks and camera cues go out on the live outputs; truth drones do not."
         + (st.last ? " · last run: " + st.last + (st.exit ? " (exit " + st.exit + ")" : "") : "");
     }
-    drawTruth2d(running ? (st.truth || []) : []);
+    drawTruth2d((running ? (st.truth || []) : []).concat(window.replayTruth || []));
     drawKills2d(st.kills || []);
   }
   async function poll() {
@@ -1530,6 +1735,70 @@ function drawKills2d(kills) {
   });
   window.simShow = show;  // the live refresh (tick) hands over the sim's state
   poll();
+})();
+
+// ---- Record: every real array's raw data under a name (s2m writes it), plus
+// one named map event, until Stop. Recordings can be re-tracked or downloaded
+// from the Events panel.
+(function () {
+  const btn = document.getElementById("recBtn");
+  if (!btn) return;
+  let on = false;
+  const mmss = s => `${String(Math.floor(s / 60)).padStart(2, "0")}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
+  function show(st) {
+    on = !!st.recording;
+    window.recOn = on;
+    btn.disabled = false;
+    btn.classList.toggle("on", on);
+    btn.textContent = on ? `■ Stop recording · ${st.label} · ${mmss(st.elapsed_s || 0)}` : "● Record";
+    btn.title = on ? `Recording every array's raw data as "${st.label}" (${st.frames} frames so far)`
+      : "Record every array's raw data under a name, for replay through the tracker" + (st.last ? " · last: " + st.last : "");
+  }
+  btn.addEventListener("click", async () => {
+    let body = null, url = "/api/record/stop";
+    if (!on) {
+      const def = "Flight " + new Date().toLocaleString([], { month:"short", day:"numeric", hour:"2-digit", minute:"2-digit", hour12:false });
+      const name = prompt("Name this recording:", def);
+      if (name === null) return;
+      body = JSON.stringify({ label: name });
+      url = "/api/record";
+    }
+    btn.disabled = true;
+    try {
+      const r = await fetch(url, { method:"POST", headers:{ "Content-Type":"application/json" }, body });
+      if (!r.ok && r.status !== 409) throw new Error((await r.json().catch(() => ({}))).error || "HTTP " + r.status);
+      show(await r.json());
+      if (typeof evRefresh === "function") evRefresh();
+    } catch (e) { btn.disabled = false; alert("Record: " + e.message); }
+  });
+  window.recShow = show;
+  TK.buttons(btn, "ghost");
+  fetch("/api/record").then(r => r.json()).then(show).catch(() => {});
+})();
+
+// ---- map clock: date and time to the millisecond. Live time; during event
+// playback the event's time; during a re-track the time the flight was flown.
+const rtClock = { base:0, at:0, speed:1, paused:false };
+function clockNow() {
+  if (rp) return { t: rp.t, mode: "REPLAY" };
+  const st = replayState;
+  if (st && st.running && rtClock.base) {
+    const el = rtClock.paused ? 0 : (performance.now() - rtClock.at) / 1000 * rtClock.speed;
+    return { t: rtClock.base + el, mode: "RE-TRACK" };
+  }
+  return { t: Date.now() / 1000, mode: window.recOn ? "REC" : "LIVE" };
+}
+(function clockLoop() {
+  const { t, mode } = clockNow(), d = new Date(t * 1000);
+  const p = (n, w = 2) => String(n).padStart(w, "0");
+  const tz = (d.toLocaleTimeString([], { timeZoneName:"short" }).split(" ").pop()) || "";
+  const date = d.toLocaleDateString([], { weekday:"short", day:"2-digit", month:"short", year:"numeric" });
+  const time = `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}<small>.${p(d.getMilliseconds(), 3)}</small>`;
+  const md = document.getElementById("clkMode");
+  if (md.textContent !== mode) { md.textContent = mode; md.className = "cm " + mode; }
+  document.getElementById("clkDate").textContent = `${date} ${tz}`;
+  document.getElementById("clkTime").innerHTML = time;
+  requestAnimationFrame(clockLoop);
 })();
 </script>
 </body>

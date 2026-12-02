@@ -14,11 +14,14 @@ pub mod http;
 pub mod lobs;
 pub mod outputs;
 pub mod pollers;
+pub mod rawrec;
 pub mod recorder;
+pub mod replay;
 pub mod sim;
 pub mod simcam;
 pub mod store;
 pub mod triage;
+pub mod truth;
 
 use crate::api::Cues;
 use crate::config::DashCfg;
@@ -43,12 +46,18 @@ pub struct Dash {
     pub cues: Cues,
     pub ground: Ground,
     pub sim: Arc<sim::SimState>,
+    pub replay: Arc<replay::Replay>,
+    pub rawrec: Arc<rawrec::RawRec>,
+    /// Every frame s2m takes in, for the Record button.
+    pub frames: tokio::sync::broadcast::Sender<Arc<crate::ingest::Frame>>,
     pub simcam: Arc<simcam::SimCam>,
     pub recorder: recorder::Recorder,
     pub triage_latest: Mutex<Value>,
     pub lobs: Mutex<lobs::LobSender>,
     /// Into s2m's ingest, for the simulator's SIM arrays.
     pub sim_tx: tokio::sync::mpsc::Sender<crate::ingest::Frame>,
+    /// ARM / DISARM (crate::arm).
+    pub arm: Arc<crate::arm::Arm>,
     camera_cache: Mutex<(f64, Option<triage::Camera>)>,
 }
 
@@ -69,6 +78,42 @@ impl Dash {
             *c = (now, camera_from(&self.settings(), &self.ground));
         }
         c.1.clone()
+    }
+
+    /// The camera while it is in use, else why not. A real camera always is;
+    /// the sim camera only while a simulation runs. It is a visual for the sim
+    /// (its cue goes only to itself on 127.0.0.1, never FAAD or TAK), so
+    /// otherwise it is off the maps and gets no cues.
+    pub fn camera_in_use(&self) -> Result<triage::Camera, &'static str> {
+        match self.camera() {
+            None => Err("no camera configured"),
+            Some(c) if c.sim && !self.sim.run().running => Err("sim camera: only while a simulation runs"),
+            Some(c) => Ok(c),
+        }
+    }
+
+    /// The camera for the pages and recordings: none while it is not in use.
+    pub fn camera_status(&self) -> Value {
+        match self.camera_in_use() {
+            Ok(_) => self.simcam.status(),
+            Err(reason) => json!({"camera": null, "state": "off", "reason": reason}),
+        }
+    }
+
+    /// Armed: the outputs send. Disarmed: nothing sent off this machine, and
+    /// a running Record stopped and saved. The arrays' websockets follow in
+    /// s2m's registry. CoT in (multicast and unicast) stays open either way,
+    /// so inbound traffic can be checked while disarmed.
+    fn apply_arm(&self, on: bool) {
+        self.outputs.set_armed(on);
+        if on {
+            return;
+        }
+        if let Some((_, event)) = self.rawrec.running() {
+            self.rawrec.stop();
+            self.recorder.end(&event);
+            info!("disarmed: the running recording was stopped and saved");
+        }
     }
 
     /// The live cues as JSON, as the pages and recordings have them.
@@ -126,7 +171,8 @@ async fn triage_loop(d: Arc<Dash>) {
     loop {
         tick.tick().await;
         n = n.wrapping_add(1);
-        let cues = d.cues.live();
+        // Replayed flights are map only: never the camera's target, never lines of bearing.
+        let cues: Vec<_> = d.cues.live().into_iter().filter(|c| !replay::is_replay(&c.uid)).collect();
         // A sim run just ended: clean every line it drew off TAK.
         let sim_running = d.sim.run().running;
         if sim_was_running && !sim_running {
@@ -140,9 +186,17 @@ async fn triage_loop(d: Arc<Dash>) {
                 d.outputs.send("lobs", m.as_bytes());
             }
         }
-        let Some(cam) = d.camera() else {
-            *d.triage_latest.lock().expect("triage") = json!({"target": null, "camera": null, "reason": "no camera configured"});
-            continue;
+        let cam = match d.camera_in_use() {
+            Ok(c) => c,
+            Err(reason) => {
+                if had_target {
+                    // Release it (a sim just ended, or the camera was removed).
+                    d.outputs.send("camera", triage::cot_spi(&Value::Null).as_bytes());
+                    had_target = false;
+                }
+                *d.triage_latest.lock().expect("triage") = json!({"target": null, "camera": null, "reason": reason});
+                continue;
+            }
         };
         let pois: Vec<Value> = store::load(&d.path("poi.json"));
         let mut res = tri.update(&cues, &pois, &cam, devices::now_s());
@@ -170,15 +224,23 @@ async fn recorder_loop(d: Arc<Dash>) {
             o.remove("candidates");
         }
         extra.insert("triage".into(), tri);
-        extra.insert("simcam".into(), d.simcam.status());
-        extra.insert("truth".into(), Value::Array(d.sim.truth_now()));
-        d.recorder.step(devices::now_s(), Value::Array(d.cot.snapshot()), cues, extra);
+        extra.insert("simcam".into(), d.camera_status());
+        let mut truth = d.sim.truth_now();
+        truth.extend(d.replay.truth_now());
+        extra.insert("truth".into(), Value::Array(truth));
+        let now = devices::now_s();
+        // A re-track's marks go into its event at the time they replay.
+        for mut m in d.replay.marks_due() {
+            m["t"] = json!((now * 1000.0).round() / 1000.0);
+            d.recorder.mark(m);
+        }
+        d.recorder.step(now, Value::Array(d.cot.snapshot()), cues, extra);
     }
 }
 
 /// Start the dashboard. `s2m_api`: s2m's own API routes, served under
 /// /api/s2m; `cues`: s2m's live cues; `ground`: s2m's terrain.
-pub async fn spawn(cfg: DashCfg, dir: PathBuf, s2m_api: axum::Router, cues: Cues, ground: Ground, sim_tx: tokio::sync::mpsc::Sender<crate::ingest::Frame>) -> Result<Arc<Dash>> {
+pub async fn spawn(cfg: DashCfg, dir: PathBuf, arm: Arc<crate::arm::Arm>, s2m_api: axum::Router, cues: Cues, ground: Ground, sim_tx: tokio::sync::mpsc::Sender<crate::ingest::Frame>, frames: tokio::sync::broadcast::Sender<Arc<crate::ingest::Frame>>) -> Result<Arc<Dash>> {
     let devices = devices::Devices::load(&dir.join("devices.json"))?;
     let pollers = pollers::Pollers::new(dir.join("sensor_gps.json"));
     let cot = cot_in::CotIn::new(cfg.cot_stale_s);
@@ -207,13 +269,50 @@ pub async fn spawn(cfg: DashCfg, dir: PathBuf, s2m_api: axum::Router, cues: Cues
         )
     };
     let dash = Arc::new(Dash {
-        cfg, dir, devices, pollers, cot, outputs, cues, ground, sim, simcam, recorder, lobs, sim_tx,
+        cfg, dir, devices, pollers, cot, outputs, cues, ground, sim, simcam, recorder, lobs, sim_tx, arm,
+        replay: Arc::new(replay::Replay::default()),
+        rawrec: Arc::new(rawrec::RawRec::default()),
+        frames,
         triage_latest: Mutex::new(json!({"target": null, "camera": null, "reason": "not started"})),
         camera_cache: Mutex::new((0.0, None)),
     });
     if dash.cfg.cot_listen {
         let iface = dash.cfg.cot_iface.parse().unwrap_or(std::net::Ipv4Addr::UNSPECIFIED);
         tokio::spawn(cot_in::listen(dash.cot.clone(), dash.cfg.cot_group, dash.cfg.cot_port, iface));
+        // FAAD's addresses: from the config and any output named FAAD, kept current.
+        let d = dash.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
+            loop {
+                tick.tick().await;
+                let mut h = d.cfg.faad_hosts.clone();
+                for o in d.outputs.snapshot()["outputs"].as_array().into_iter().flatten() {
+                    if o["name"].as_str().is_some_and(|n| n.to_ascii_uppercase().contains("FAAD"))
+                        && let Some(ip) = o["host"].as_str().and_then(|s| s.parse().ok())
+                    {
+                        h.push(ip);
+                    }
+                }
+                d.cot.set_faad_hosts(h);
+            }
+        });
+        for &p in &dash.cfg.cot_unicast_udp {
+            tokio::spawn(cot_in::listen_udp(dash.cot.clone(), p));
+        }
+        for &p in &dash.cfg.cot_unicast_tcp {
+            tokio::spawn(cot_in::listen_tcp(dash.cot.clone(), p));
+        }
+    }
+    // ARM / DISARM: the outputs and the Record button follow it.
+    {
+        let (d, mut rx) = (dash.clone(), dash.arm.subscribe());
+        d.apply_arm(*rx.borrow_and_update());
+        tokio::spawn(async move {
+            while rx.changed().await.is_ok() {
+                let on = *rx.borrow_and_update();
+                d.apply_arm(on);
+            }
+        });
     }
     dash.devices.start_pinging().await;
     if dash.cfg.pollers {

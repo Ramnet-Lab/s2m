@@ -1,0 +1,24 @@
+#!/usr/bin/env python3
+"""Fill the firewall's FAAD address set (table ip s2m_faad, set faad) from the
+host of every unicast output named FAAD in s2m's dashboard/outputs.json."""
+import ipaddress, json, subprocess, sys
+OUT = "/home/s2m/s2m/dashboard/outputs.json"
+RULES = "/etc/nftables.d/s2m-faad-any-port.nft"
+try:
+    outs = json.load(open(OUT))
+except Exception as e:
+    sys.exit(f"s2m-faad-sync: {OUT}: {e}")
+ips = set()
+for o in outs:
+    if "FAAD" in str(o.get("name", "")).upper() and o.get("mode") == "unicast":
+        try:
+            ip = ipaddress.ip_address(str(o.get("host", "")))
+            if ip.version == 4:
+                ips.add(str(ip))
+        except ValueError:
+            pass
+if subprocess.run(["nft", "list", "set", "ip", "s2m_faad", "faad"], capture_output=True).returncode:
+    subprocess.run(["nft", "-f", RULES], check=True)
+cmd = "flush set ip s2m_faad faad\n" + (f"add element ip s2m_faad faad {{ {', '.join(sorted(ips))} }}\n" if ips else "")
+subprocess.run(["nft", "-f", "-"], input=cmd.encode(), check=True)
+print("s2m-faad-sync: FAAD addresses:", ", ".join(sorted(ips)) or "none")

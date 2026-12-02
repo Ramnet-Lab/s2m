@@ -10,6 +10,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 use tokio::sync::mpsc;
@@ -42,13 +43,43 @@ struct Entry {
 pub struct Registry {
     /// false in replay mode: nodes are listed but not connected.
     live: bool,
+    /// false (disarmed): no node is connected (crate::arm).
+    armed: AtomicBool,
     tx: mpsc::Sender<Frame>,
     nodes: Mutex<BTreeMap<String, Entry>>,
 }
 
 impl Registry {
     pub fn new(live: bool, tx: mpsc::Sender<Frame>) -> Arc<Self> {
-        Arc::new(Self { live, tx, nodes: Mutex::new(BTreeMap::new()) })
+        Arc::new(Self { live, armed: AtomicBool::new(true), tx, nodes: Mutex::new(BTreeMap::new()) })
+    }
+
+    /// A node's connection task, if nodes are connected (live and armed).
+    fn connect(self: &Arc<Self>, cfg: &NodeCfg) -> Option<AbortHandle> {
+        (self.live && self.armed.load(Ordering::SeqCst)).then(|| tokio::spawn(ingest::run_node(cfg.clone(), self.tx.clone(), self.clone())).abort_handle())
+    }
+
+    /// Armed: connect every node (and ones added later). Disarmed: close
+    /// every node's websocket, and connect none until armed again.
+    pub fn set_armed(self: &Arc<Self>, on: bool) {
+        self.armed.store(on, Ordering::SeqCst);
+        let mut nodes = self.nodes.lock().unwrap();
+        for (name, e) in nodes.iter_mut() {
+            if on {
+                if e.task.is_none() {
+                    e.task = self.connect(&e.cfg);
+                }
+                if e.status.last_error.as_deref() == Some("disarmed") {
+                    e.status.last_error = None;
+                }
+            } else if let Some(t) = e.task.take() {
+                t.abort();
+                info!(node = %name, "disarmed: websocket closed");
+                e.status.connected = false;
+                e.status.connected_since = None;
+                e.status.last_error = Some("disarmed".into());
+            }
+        }
     }
 
     /// Make the registered nodes match `want`: start new ones, stop ones that
@@ -74,9 +105,10 @@ impl Registry {
                 warn!(node = %name, "skipping sensor: {e}");
                 continue;
             }
-            let task = self.live.then(|| tokio::spawn(ingest::run_node(cfg.clone(), self.tx.clone(), self.clone())).abort_handle());
+            let task = self.connect(&cfg);
             info!(node = %cfg.name, url = %cfg.url, "registered");
-            nodes.insert(name, Entry { cfg, status: NodeStatus::default(), task });
+            let status = NodeStatus { last_error: (self.live && task.is_none()).then(|| "disarmed".into()), ..Default::default() };
+            nodes.insert(name, Entry { cfg, status, task });
         }
     }
 
@@ -93,7 +125,12 @@ impl Registry {
         self.nodes.lock().unwrap().get(name).and_then(|e| e.cfg.position)
     }
 
+    /// From a node's connection task. Ignored once disarmed: a task being
+    /// stopped can still report once before it ends.
     pub fn update_status(&self, name: &str, f: impl FnOnce(&mut NodeStatus)) {
+        if !self.armed.load(Ordering::SeqCst) {
+            return;
+        }
         if let Some(e) = self.nodes.lock().unwrap().get_mut(name) {
             f(&mut e.status);
         }

@@ -6,6 +6,10 @@
 //! drawings or control messages. Detections are left out, since the map shows
 //! them as s2m's own processed tracks: s2m's CoT (uid s2m-...) and any
 //! non-friendly air track, such as the arrays' built-in detections.
+//!
+//! CoT sent straight to this machine (unicast: FAAD sends its tracks back
+//! this way, UDP or TCP on the standard CoT ports) is kept whole, detections
+//! included, and tagged `src: "faad"` so the maps show it as FAAD's picture.
 
 use super::devices::now_s;
 use serde_json::{Value, json};
@@ -25,11 +29,18 @@ pub struct Track {
     pub course: Option<f64>,
     pub speed: Option<f64>,
     pub at: f64,
+    /// "faad" for CoT sent to us unicast, else "" (the SA multicast).
+    pub src: &'static str,
+    /// Who sent it (IP), for unicast CoT.
+    pub from: String,
 }
 
 pub struct CotIn {
     tracks: Mutex<HashMap<String, Track>>,
     stale_s: f64,
+    /// FAAD's addresses: CoT from these is FAAD's, on any port (the SA
+    /// multicast port included).
+    faad_hosts: Mutex<Vec<std::net::IpAddr>>,
 }
 
 // TAK Protocol v1 (takproto's takmessage/cotevent/detail/contact/track), only
@@ -106,6 +117,11 @@ fn is_detection(uid: &str, affil: &str, dim: &str) -> bool {
 
 /// (uid, track) from one datagram, if it is a track to keep.
 pub fn parse(data: &[u8], now: f64) -> Option<(String, Track)> {
+    parse_as(data, now, "")
+}
+
+/// As parse; `src` "faad" keeps detections too.
+pub fn parse_as(data: &[u8], now: f64, src: &'static str) -> Option<(String, Track)> {
     let (uid, cot_type, name, lat, lon, hae, course, speed) = if data.starts_with(&[0xbf, 0x01, 0xbf]) {
         let m: TakMessage = prost::Message::decode(&data[3..]).ok()?;
         let e = m.cot_event?;
@@ -145,20 +161,43 @@ pub fn parse(data: &[u8], now: f64) -> Option<(String, Track)> {
         return None;
     }
     let (affil, dim) = classify(&cot_type);
-    if is_detection(&uid, affil, dim) {
+    if src.is_empty() && is_detection(&uid, affil, dim) {
         return None;
     }
     let name = name.unwrap_or_else(|| uid.clone());
-    Some((uid, Track { name, cot_type, affil, dim, lat, lon, hae, course, speed, at: now }))
+    // FAAD's copy of a track keeps its own key, so it never replaces the SA one.
+    let key = if src.is_empty() { uid } else { format!("{src}:{uid}") };
+    Some((key, Track { name, cot_type, affil, dim, lat, lon, hae, course, speed, at: now, src, from: String::new() }))
 }
 
 impl CotIn {
     pub fn new(stale_s: f64) -> Arc<Self> {
-        Arc::new(Self { tracks: Mutex::new(HashMap::new()), stale_s })
+        Arc::new(Self { tracks: Mutex::new(HashMap::new()), stale_s, faad_hosts: Mutex::new(vec![]) })
+    }
+
+    pub fn set_faad_hosts(&self, h: Vec<std::net::IpAddr>) {
+        *self.faad_hosts.lock().expect("faad hosts") = h;
+    }
+
+    /// From the SA multicast port: FAAD's if it came from a FAAD address.
+    pub fn ingest_from(&self, data: &[u8], from: std::net::IpAddr) {
+        if self.faad_hosts.lock().expect("faad hosts").contains(&from) {
+            self.ingest_unicast(data, from);
+        } else {
+            self.ingest(data);
+        }
     }
 
     pub fn ingest(&self, data: &[u8]) {
         if let Some((uid, t)) = parse(data, now_s()) {
+            self.tracks.lock().expect("cot tracks").insert(uid, t);
+        }
+    }
+
+    /// CoT sent to us unicast (FAAD): every track kept, tagged.
+    pub fn ingest_unicast(&self, data: &[u8], from: std::net::IpAddr) {
+        if let Some((uid, mut t)) = parse_as(data, now_s(), "faad") {
+            t.from = from.to_string();
             self.tracks.lock().expect("cot tracks").insert(uid, t);
         }
     }
@@ -171,7 +210,8 @@ impl CotIn {
         t.iter()
             .map(|(uid, v)| {
                 json!({"uid": uid, "name": v.name, "type": v.cot_type, "affil": v.affil, "dim": v.dim,
-                       "lat": v.lat, "lon": v.lon, "hae": v.hae, "course": v.course, "speed": v.speed})
+                       "lat": v.lat, "lon": v.lon, "hae": v.hae, "course": v.course, "speed": v.speed,
+                       "src": v.src, "from": v.from})
             })
             .collect()
     }
@@ -198,10 +238,96 @@ pub async fn listen(cot: Arc<CotIn>, group: Ipv4Addr, port: u16, iface: Ipv4Addr
     tracing::info!(%group, port, "dashboard: CoT ingest joined");
     let mut buf = vec![0u8; 65535];
     loop {
-        if let Ok((n, _)) = sock.recv_from(&mut buf).await {
-            cot.ingest(&buf[..n]);
+        if let Ok((n, from)) = sock.recv_from(&mut buf).await {
+            cot.ingest_from(&buf[..n], from.ip());
         }
     }
+}
+
+/// Unicast CoT on UDP `port` (any address of this machine).
+pub async fn listen_udp(cot: Arc<CotIn>, port: u16) {
+    let sock = match tokio::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port)).await {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::warn!("dashboard: unicast CoT on udp {port}: {e}");
+            return;
+        }
+    };
+    tracing::info!(port, "dashboard: unicast CoT (FAAD) listening, udp");
+    let mut buf = vec![0u8; 65535];
+    loop {
+        if let Ok((n, from)) = sock.recv_from(&mut buf).await {
+            cot.ingest_unicast(&buf[..n], from.ip());
+        }
+    }
+}
+
+/// Unicast CoT on TCP `port`: a stream of XML events, or TAK Protocol
+/// stream messages (0xbf, varint length, protobuf).
+pub async fn listen_tcp(cot: Arc<CotIn>, port: u16) {
+    let l = match tokio::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).await {
+        Ok(l) => l,
+        Err(e) => {
+            tracing::warn!("dashboard: unicast CoT on tcp {port}: {e}");
+            return;
+        }
+    };
+    tracing::info!(port, "dashboard: unicast CoT (FAAD) listening, tcp");
+    loop {
+        let Ok((mut s, from)) = l.accept().await else { continue };
+        let cot = cot.clone();
+        tokio::spawn(async move {
+            use tokio::io::AsyncReadExt;
+            let (mut buf, mut chunk) = (Vec::<u8>::new(), vec![0u8; 16384]);
+            while let Ok(n) = s.read(&mut chunk).await {
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                for msg in split_stream(&mut buf) {
+                    cot.ingest_unicast(&msg, from.ip());
+                }
+                if buf.len() > 1 << 20 {
+                    buf.clear(); // junk: start over
+                }
+            }
+        });
+    }
+}
+
+/// Whole messages off the front of a TCP CoT stream; the rest stays in `buf`.
+pub fn split_stream(buf: &mut Vec<u8>) -> Vec<Vec<u8>> {
+    let mut out = vec![];
+    loop {
+        let start = buf.iter().position(|b| !b.is_ascii_whitespace()).unwrap_or(buf.len());
+        buf.drain(..start);
+        if buf.is_empty() {
+            break;
+        }
+        if buf[0] == 0xbf {
+            // TAK Protocol stream: 0xbf, varint length, payload. parse() wants mesh framing.
+            let (mut len, mut shift, mut i) = (0usize, 0, 1);
+            while i < buf.len() && i < 11 {
+                len |= ((buf[i] & 0x7f) as usize) << shift;
+                shift += 7;
+                i += 1;
+                if buf[i - 1] & 0x80 == 0 {
+                    break;
+                }
+            }
+            if i >= buf.len() || buf[i - 1] & 0x80 != 0 || buf.len() < i + len {
+                break;
+            }
+            let mut m = vec![0xbf, 0x01, 0xbf];
+            m.extend_from_slice(&buf[i..i + len]);
+            buf.drain(..i + len);
+            out.push(m);
+        } else {
+            let Some(end) = buf.windows(8).position(|w| w == b"</event>") else { break };
+            out.push(buf.drain(..end + 8).collect());
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -233,5 +359,23 @@ mod tests {
         assert!(parse(ev("HX128IPM-1.uas.2", "a-u-A-M-F-Q").as_bytes(), 0.0).is_none(), "array's built-in detection");
         assert!(parse(ev("s2m-lob-x", "u-d-f").as_bytes(), 0.0).is_none(), "a drawing");
         assert!(parse(ev("T1", "a-f-A-M-F-Q").as_bytes(), 0.0).is_some(), "friendly air is kept");
+        let (k, t) = parse_as(ev("FAAD-7", "a-h-A-M-F-Q").as_bytes(), 0.0, "faad").expect("FAAD keeps hostile air");
+        assert_eq!((k.as_str(), t.src, t.affil), ("faad:FAAD-7", "faad", "hostile"));
+    }
+
+    #[test]
+    fn tcp_stream_split() {
+        let mut b = br#"<?xml version="1.0"?><event uid="A"><point lat="1" lon="2"/></event>
+<event uid="B"><point lat="1" lon="2"/></ev"#.to_vec();
+        let m = split_stream(&mut b);
+        assert_eq!(m.len(), 1);
+        assert!(String::from_utf8_lossy(&m[0]).contains("uid=\"A\""));
+        b.extend_from_slice(b"ent>");
+        assert_eq!(split_stream(&mut b).len(), 1);
+        assert!(b.is_empty());
+        let mut p = vec![0xbf, 3, 1, 2, 3, 0xbf, 5, 9];
+        let m = split_stream(&mut p);
+        assert_eq!(m, vec![vec![0xbf, 1, 0xbf, 1, 2, 3]]);
+        assert_eq!(p, vec![0xbf, 5, 9]);
     }
 }

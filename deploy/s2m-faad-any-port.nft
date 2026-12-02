@@ -1,0 +1,16 @@
+#!/usr/sbin/nft -f
+# FAAD can send its CoT to this machine on ANY UDP port: new UDP flows from
+# FAAD's address go to s2m's unicast CoT input (4242), which marks them FAAD's.
+# Nothing else is touched: other senders, TCP, and replies to s2m's own traffic
+# pass as before. The set of FAAD addresses is filled from the FAAD output's
+# host in dashboard/outputs.json by s2m-faad-sync (s2m-faad-sync.path runs it
+# whenever that file changes, and at boot).
+table ip s2m_faad
+delete table ip s2m_faad
+table ip s2m_faad {
+	set faad { type ipv4_addr; }
+	chain prerouting {
+		type nat hook prerouting priority dstnat; policy accept;
+		ip saddr @faad fib daddr type local udp dport != 4242 counter redirect to :4242
+	}
+}

@@ -26,7 +26,7 @@ if [ "${1:-}" != "--no-build" ]; then
     bin=target/release/s2m
     if [ ! -x "$bin" ] || [ -n "$(find src Cargo.toml Cargo.lock -newer "$bin" -print -quit 2>/dev/null)" ]; then
         say "s2m source changed: building..."
-        if ! cargo build --release 2>&1 | tail -3; then say "BUILD FAILED: not restarting"; exit 1; fi
+        if ! cargo build --release > logs/build.log 2>&1; then tail -20 logs/build.log; say "BUILD FAILED: not restarting"; exit 1; fi
     else
         say "s2m binary up to date"
     fi
@@ -51,6 +51,15 @@ import json, sys
 n = json.load(sys.stdin); up = [x['name'] for x in n if x['status']['connected']]
 print(f'arrays connected: {len(up)} of {len(n)}' + (' (down: ' + ', '.join(x['name'] for x in n if not x['status']['connected']) + ')' if len(up) < len(n) else ''))
 " 2>/dev/null || echo "arrays: s2m API not readable"
+curl -s -m 3 http://127.0.0.1:8766/api/arm | python3 -c "
+import json, sys
+print('ARMED' if json.load(sys.stdin)['armed'] else 'DISARMED: arrays not connected, nothing sent out (CoT in stays open). ARM it from the dashboard.')
+" 2>/dev/null || echo "arm state: dashboard API not readable"
+curl -s -m 3 http://127.0.0.1:8766/api/storage | python3 -c "
+import json, sys
+for k, s in json.load(sys.stdin).items():
+    print(f\"storage: {k:10s} {s['dir']}  \" + (f\"on {s['mount']}, {s['free'] / 1e9:.0f} GB free\" if s['ok'] else 'MISSING: nothing can be saved (is the SSD mounted?)'))
+" 2>/dev/null || echo "storage: dashboard API not readable"
 curl -s -m 3 http://127.0.0.1:8766/api/outputs | python3 -c "
 import json, sys
 for o in json.load(sys.stdin)['outputs']:

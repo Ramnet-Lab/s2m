@@ -1,0 +1,8 @@
+[Unit]
+Description=s2m: re-sync FAAD's firewall address when the outputs change
+
+[Path]
+PathChanged=/home/s2m/s2m/dashboard/outputs.json
+
+[Install]
+WantedBy=multi-user.target

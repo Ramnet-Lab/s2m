@@ -15,6 +15,7 @@ use super::devices::now_s;
 use serde_json::{Value, json};
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
@@ -96,6 +97,13 @@ pub fn validate(o: &Value) -> Result<OutCfg, String> {
     let id = if id_ok { id } else { format!("out-{}", &uuid::Uuid::new_v4().simple().to_string()[..10]) };
     let enabled = o.get("enabled").map(|v| v.as_bool().unwrap_or(true)).unwrap_or(true);
     Ok(OutCfg { id, name, enabled, content, transport, mode, host, port: port as u16, ttl: ttl as u32 })
+}
+
+impl OutCfg {
+    /// To this machine itself (the sim camera): still sent while disarmed.
+    pub fn local(&self) -> bool {
+        self.host == "localhost" || self.host.parse::<IpAddr>().is_ok_and(|a| a.is_loopback())
+    }
 }
 
 pub fn describe(c: &OutCfg) -> String {
@@ -203,6 +211,8 @@ impl Sender {
 pub struct Outputs {
     file: PathBuf,
     inner: Mutex<(Vec<OutCfg>, Vec<Sender>)>,
+    /// false (disarmed): only outputs to this machine send (crate::arm).
+    armed: AtomicBool,
 }
 
 impl Outputs {
@@ -230,7 +240,7 @@ impl Outputs {
                 c
             }
         };
-        let o = Arc::new(Self { file, inner: Mutex::new((vec![], vec![])) });
+        let o = Arc::new(Self { file, inner: Mutex::new((vec![], vec![])), armed: AtomicBool::new(true) });
         o.apply(cfgs);
         o
     }
@@ -270,12 +280,22 @@ impl Outputs {
         Ok(())
     }
 
+    /// Armed: send as set. Disarmed: nothing leaves this machine.
+    pub fn set_armed(&self, on: bool) {
+        self.armed.store(on, Ordering::SeqCst);
+    }
+
+    /// Whether this output sends now (armed, or to this machine).
+    fn sending(&self, c: &OutCfg) -> bool {
+        self.armed.load(Ordering::SeqCst) || c.local()
+    }
+
     /// Queue `data` to every enabled output of this content; how many.
     pub fn send(&self, content: &str, data: &[u8]) -> usize {
         let g = self.inner.lock().expect("outputs");
         let data: Arc<[u8]> = Arc::from(data);
         let mut n = 0;
-        for s in g.1.iter().filter(|s| s.cfg.content == content) {
+        for s in g.1.iter().filter(|s| s.cfg.content == content && self.sending(&s.cfg)) {
             s.put(data.clone());
             n += 1;
         }
@@ -283,7 +303,7 @@ impl Outputs {
     }
 
     pub fn has(&self, content: &str) -> bool {
-        self.inner.lock().expect("outputs").1.iter().any(|s| s.cfg.content == content)
+        self.inner.lock().expect("outputs").1.iter().any(|s| s.cfg.content == content && self.sending(&s.cfg))
     }
 
     pub fn snapshot(&self) -> Value {
@@ -294,9 +314,11 @@ impl Outputs {
             o.insert("dest".into(), json!(describe(c)));
             o.insert("content_label".into(), json!(CONTENTS.iter().find(|(k, _)| *k == c.content).map(|(_, l)| *l).unwrap_or("")));
             o.insert("status".into(), g.1.iter().find(|s| s.cfg.id == c.id).map(|s| s.status()).unwrap_or(Value::Null));
+            o.insert("muted".into(), json!(c.enabled && !self.sending(c)));
             v
         }).collect();
-        json!({"outputs": outs, "contents": CONTENTS.iter().map(|(k, l)| (k.to_string(), json!(l))).collect::<serde_json::Map<_, _>>()})
+        json!({"outputs": outs, "armed": self.armed.load(Ordering::SeqCst),
+               "contents": CONTENTS.iter().map(|(k, l)| (k.to_string(), json!(l))).collect::<serde_json::Map<_, _>>()})
     }
 }
 
@@ -329,6 +351,27 @@ mod tests {
         let mut buf = [0u8; 64];
         let n = tokio::time::timeout(Duration::from_secs(2), rx.recv(&mut buf)).await.unwrap().unwrap();
         assert_eq!(&buf[..n], b"<event/>");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn disarmed_sends_only_to_this_machine() {
+        let dir = std::env::temp_dir().join(format!("s2m-out-arm-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // 192.0.2.1 (documentation range): nothing is sent to it here, armed or not.
+        let o = Outputs::load(dir.join("outputs.json"), vec![
+            json!({"name": "Sim camera", "content": "camera", "transport": "udp", "host": "127.0.0.1", "port": 9}),
+            json!({"name": "FAAD", "content": "detections", "transport": "udp", "host": "192.0.2.1", "port": 22500}),
+        ]);
+        assert!(o.has("camera") && o.has("detections"));
+        o.set_armed(false);
+        assert!(o.has("camera") && !o.has("detections"));
+        assert_eq!(o.send("detections", b"<event/>"), 0, "muted while disarmed");
+        let snap = o.snapshot();
+        let muted: Vec<bool> = snap["outputs"].as_array().unwrap().iter().map(|x| x["muted"].as_bool().unwrap()).collect();
+        assert_eq!((snap["armed"].as_bool(), muted), (Some(false), vec![false, true]));
+        o.set_armed(true);
+        assert!(o.has("detections"));
         std::fs::remove_dir_all(dir).ok();
     }
 }

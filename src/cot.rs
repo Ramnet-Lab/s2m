@@ -133,6 +133,7 @@ mod tests {
             speed_mps: None,
             range_source: "assumed",
             range_max_m: None,
+            band_agl_m: None,
             confidence: 0.8,
             sources: vec![src.clone()],
         };
