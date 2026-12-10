@@ -33,8 +33,10 @@ fi
 if command -v brew >/dev/null 2>&1; then
     brew_path=$(command -v brew)
 elif [[ ! -x $brew_path ]]; then
+    printf 'Homebrew will ask for your Mac password once.\n'
     brew_installer=$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)
-    NONINTERACTIVE=1 /bin/bash -c "$brew_installer" </dev/null
+    /bin/bash -c "$brew_installer"
+    [[ -x $brew_path ]] || die "Homebrew was not installed at $brew_path. Re-run ./install.sh after installing Homebrew."
 fi
 brew_env=$("$brew_path" shellenv)
 eval "$brew_env"
