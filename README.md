@@ -10,12 +10,12 @@ git clone https://github.com/Ramnet-Lab/s2m && cd s2m && ./install.sh && ./start
 
 Requirements: macOS (Apple Silicon or Intel), internet for the first install, and the Mac on the sensor LAN so it can reach the arrays at `ws://{ip}:8888/api/v2`.
 
-`./install.sh` is non-interactive, needs no sudo and is safe to re-run. It installs what is missing:
+`./install.sh` first checks this Mac for what s2m needs and lists each item as `ok` or `MISSING`. If anything is missing it explains what it will install and whether you will need your password, asks `Install them now? [Y/n]`, installs it, then builds. It is safe to re-run.
 
-- Xcode Command Line Tools. If they are missing it starts their install and asks you to re-run `./install.sh` when it finishes.
-- Homebrew.
-- Rust via rustup (s2m needs Rust 1.89 or newer, edition 2024).
-- Python 3.10 or newer.
+- Xcode Command Line Tools (compilers, git). macOS opens a dialog: click Install and accept the license. The installer waits and carries on by itself when they are done.
+- Rust 1.89 or newer (edition 2024), via rustup into your home folder. No password.
+- Python 3.10 or newer. If the Mac has none, it installs Homebrew's `python`. No password.
+- Homebrew, only when Python has to be installed and Homebrew is missing. This is the one step that needs your Mac login password, and your account must be an administrator.
 
 Then it runs `git submodule update --init`, `cargo build --release`, creates `dashboard/.venv` from `dashboard/requirements.txt`, fetches CesiumJS for the 3D map (optional; skipped with a warning when offline), and copies `s2m.example.toml` to `s2m.toml` only if `s2m.toml` does not exist yet.
 
@@ -78,7 +78,8 @@ It should print JSON track and cue events for one track, `s2m-north-c-north`: si
 - **Port in use** (8766 or 8767): another copy is still running. Stop it, or find it with `lsof -i :8766` / `lsof -i :8767`.
 - **Logs**: `logs/s2m.log` and `logs/dashboard.log`. For more s2m detail, stop `start.sh` and run s2m alone: `RUST_LOG=debug target/release/s2m --config s2m.toml`.
 - **Install failed or half done**: re-run `./install.sh`. It skips what is already installed.
-- **Xcode Command Line Tools prompt**: accept the macOS dialog, wait for it to finish, then re-run `./install.sh`.
+- **Xcode Command Line Tools dialog**: click Install and accept the license. `./install.sh` waits for it and continues on its own.
+- **Password prompt**: only for installing Homebrew. Type your Mac login password (nothing shows while you type) and press Return. Non-admin accounts need an admin to install Homebrew from https://brew.sh first.
 - **Sensors not connecting**: the Mac must be on the sensor LAN and reach each array on TCP port 8888 (`ws://{ip}:8888/api/v2`). Check the IP on the Status tab and that the array answers ping.
 - **macOS firewall prompt** ("accept incoming network connections" for `python` or `s2m`): allow it only on the trusted sensor LAN. The dashboard binds `0.0.0.0` with no authentication, so anyone who can reach port 8766 can change sensors and outputs. For local-only use, run `BIND=127.0.0.1 ./start.sh`.
 - **No CoT tracks on the map** on a multi-homed Mac: set `COT_IFACE` (see First-time setup).
