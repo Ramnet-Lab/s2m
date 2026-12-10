@@ -7,6 +7,7 @@ nodes.json.tmp
 /logs
 .DS_Store
 dashboard/overlays.json
+dashboard/.venv/
 /captures
 dashboard/events/
 dashboard/vendor/cesium/
