@@ -14,7 +14,7 @@ Requirements: macOS (Apple Silicon or Intel), internet for the first install, an
 
 - Xcode Command Line Tools. If they are missing it starts their install and asks you to re-run `./install.sh` when it finishes.
 - Homebrew.
-- Rust via rustup (s2m needs Rust 1.85 or newer, edition 2024).
+- Rust via rustup (s2m needs Rust 1.89 or newer, edition 2024).
 - Python 3.10 or newer.
 
 Then it runs `git submodule update --init`, `cargo build --release`, creates `dashboard/.venv` from `dashboard/requirements.txt`, fetches CesiumJS for the 3D map (optional; skipped with a warning when offline), and copies `s2m.example.toml` to `s2m.toml` only if `s2m.toml` does not exist yet.
@@ -66,10 +66,12 @@ Dashboard: open http://localhost:8766 and check the **S2M** tab. Each sensor sho
 Offline smoke test, no sensors needed (synthetic two-node recording):
 
 ```sh
-target/release/s2m --replay samples/two_node.jsonl --speed 0 --print
+target/release/s2m --config /dev/null --replay samples/two_node.jsonl --speed 0 --print
 ```
 
-It should print JSON track and cue events and end with one fused track, `s2m-north-c-north`. Before the two nodes fuse, `east` also goes out as its own single-node track (`s2m-east-c-east`), which is then dropped. The run logs a `no terrain` warning on a fresh clone; that is expected.
+Use `--config /dev/null`, not `s2m.toml`: `--replay` does not turn off outputs, so with the deployment config the synthetic tracks would go to CoT, REST and MEDUSA. With an empty config every output is off.
+
+It should print JSON track and cue events for one track, `s2m-north-c-north`: single-node while only `north` hears the drone, fused once `east` does. The run logs a `no terrain` warning; that is expected.
 
 ## Troubleshooting
 
@@ -78,7 +80,7 @@ It should print JSON track and cue events and end with one fused track, `s2m-nor
 - **Install failed or half done**: re-run `./install.sh`. It skips what is already installed.
 - **Xcode Command Line Tools prompt**: accept the macOS dialog, wait for it to finish, then re-run `./install.sh`.
 - **Sensors not connecting**: the Mac must be on the sensor LAN and reach each array on TCP port 8888 (`ws://{ip}:8888/api/v2`). Check the IP on the Status tab and that the array answers ping.
-- **macOS firewall prompt** ("accept incoming network connections" for `python` or `s2m`): allow it. The dashboard must accept connections to be viewed from other machines, and to receive CoT.
+- **macOS firewall prompt** ("accept incoming network connections" for `python` or `s2m`): allow it only on the trusted sensor LAN. The dashboard binds `0.0.0.0` with no authentication, so anyone who can reach port 8766 can change sensors and outputs. For local-only use, run `BIND=127.0.0.1 ./start.sh`.
 - **No CoT tracks on the map** on a multi-homed Mac: set `COT_IFACE` (see First-time setup).
 
 ## Linux server deployment
@@ -105,7 +107,7 @@ Flags:
 - `--print` prints each output event as JSON.
 - `RUST_LOG=debug` gives more logging.
 
-`samples/two_node.jsonl` is synthetic (two nodes, one drone, made by `samples/gen_two_node.py`), not a real capture.
+`samples/two_node.jsonl` is synthetic (two nodes, one drone, made by `samples/gen_two_node.py`), not a real capture. When replaying, pass `--config /dev/null` (or a config with no outputs): `--replay` still sends to every output the config enables.
 
 s2m's local API (`[api] bind`, default `127.0.0.1:8767`, keep it on loopback): `GET /api/nodes` (sensor status), `GET /api/nodes/{name}/stream` (Server-Sent Events of raw frames), `GET /api/cues`.
 
